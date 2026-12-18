@@ -2880,3 +2880,26 @@ test('owner-only mode restricts manual sends and live events to the verified dir
   await waitFor(() => events.includes(owner))
   assert.deepEqual(events, [owner])
 })
+
+test('owner-only startup without an owner keeps pairing reads but blocks sends and events', async t => {
+  for (const empty of [true, false]) {
+    const dir = await mkdtemp(join(tmpdir(), 'dot-unpaired-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    if (empty) await writeFile(join(dir, 'owner-identities.json'), '{"version":1,"ownerIds":[]}', {mode:0o600})
+    const { bridge, sockets, sentMessages } = createHarness(dir, { options: { ownerOnly: true } })
+    t.after(() => bridge.stop())
+    const events = []
+    bridge.on('message', message => events.push(message))
+    await bridge.start()
+    sockets[0].ev.emit('connection.update', { connection: 'open' })
+    const chatId = '123456789@lid'
+    await bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid: chatId, id: 'pairing', fromMe: false },
+      messageTimestamp: Math.floor(Date.now() / 1000), message: { conversation: 'pair' }
+    }] })
+    assert.equal(bridge.store.data.messages.at(-1).id, 'pairing')
+    assert.deepEqual(events, [])
+    await assert.rejects(bridge.sendText({ chatId, text: 'blocked', idempotencyKey: 'manual:blocked' }), /verified owner/)
+    assert.deepEqual(sentMessages, [])
+  }
+})

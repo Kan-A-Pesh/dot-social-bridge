@@ -16,7 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 start() {
-  id=$(docker run --network "$network" --network-alias bridge --cap-drop ALL --security-opt no-new-privileges:true --init -d -e PUBLIC_URL -e ADMIN_TOKEN -e OWNER_LID -v "$volume:/data" "$image")
+  id=$(docker run --network "$network" --network-alias bridge --cap-drop ALL --security-opt no-new-privileges:true --init -d -e TRUSTED_PROXY=localhost -e PUBLIC_URL -e ADMIN_TOKEN -e OWNER_LID -v "$volume:/data" "$image")
   docker run --rm --network "$network" "$image" node --input-type=module -e '
     import assert from "node:assert/strict"
     import {setTimeout as delay} from "node:timers/promises"
@@ -25,7 +25,10 @@ start() {
       try { await fetch(base+"/healthz"); break } catch {await delay(500)}
     }
     assert.equal((await (await fetch(base+"/healthz")).json()).ok,true)
-    assert.equal((await (await fetch(base+"/.well-known/oauth-authorization-server")).json()).issuer,"https://dot.example.org")
+    const metadata = await (await fetch(base+"/.well-known/oauth-authorization-server")).json()
+    assert.equal(metadata.issuer,"https://dot.example.org")
+    assert.equal(metadata.scopes_supported.includes("whatsapp.read"),true)
+    assert.equal(metadata.scopes_supported.some(scope=>/instagram|facebook/.test(scope)),false)
     assert.equal((await (await fetch(base+"/.well-known/oauth-protected-resource/mcp")).json()).resource,"https://dot.example.org/mcp")
     assert.equal((await fetch(base+"/mcp",{method:"POST"})).status,401)
     console.log("HTTP and OAuth metadata OK")

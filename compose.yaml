@@ -4,9 +4,11 @@ services:
     restart: unless-stopped
     init: true
     environment:
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-coolify-proxy}
       PUBLIC_URL: ${PUBLIC_URL:?HTTPS origin required}
       OWNER_LID: ${OWNER_LID:-}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?Set a private admin password}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_TOKEN_FILE: ${ADMIN_TOKEN_FILE:-}
     expose:
       - "4391"
     volumes:
