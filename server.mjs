@@ -970,7 +970,8 @@ async function main() {
   ]);
   const logger = pino({ level: process.env.LOG_LEVEL || "info", redact: { paths: ["req.headers.authorization", "authorization", "token", "qr", "adminToken"], censor: "[redacted]" } });
   const dataDir = process.env.DATA_DIR;
-  const bridge = new WhatsAppBridge({ dataDir, logger });
+  const container = process.env.DOT_CONTAINER === "1";
+  const bridge = new WhatsAppBridge({ dataDir, logger, ownerOnly: container });
   const metaBridge = new MetaBridge({
     dataDir,
     publicUrl: process.env.PUBLIC_URL,
@@ -991,7 +992,8 @@ async function main() {
   await events.start();
   const server = await createApp({ bridge, events, metaBridge, instagramPrivateBridge, config: { dataDir }, logger });
   const port = Number.parseInt(process.env.PORT || "4391", 10);
-  server.listen(port, "127.0.0.1", () => logger.info({ port, host: "127.0.0.1" }, "private WhatsApp MCP listening"));
+  const host = container ? "0.0.0.0" : "127.0.0.1";
+  server.listen(port, host, () => logger.info({ port, host }, "private WhatsApp MCP listening"));
   const shutdown = async () => {
     server.close();
     await Promise.allSettled([events.stop(), metaBridge.stop(), instagramPrivateBridge.stop(), bridge.stop()]);

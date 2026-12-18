@@ -1,0 +1,7 @@
+*
+!*.mjs
+!package.json
+!package-lock.json
+!console/
+!console/**
+*.test.mjs
