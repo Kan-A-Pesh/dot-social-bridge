@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { createApp } from "./server.mjs";
+import { createApp, runtimeOptions } from "./server.mjs";
 
 const ADMIN_TOKEN = "owner-test-token-which-is-long";
 const PUBLIC_URL = "http://localhost:4391";
@@ -118,6 +118,7 @@ async function fixture(t, options = {}) {
       adminToken: ADMIN_TOKEN,
       allowInsecureHttp: true,
       allowLocalRedirects: true,
+      trustedProxies: options.trustedProxies,
       ...(options.now ? { now: options.now } : {}),
     },
     logger: {},
@@ -727,4 +728,26 @@ test("admin session is Secure HttpOnly and operations require single-use CSRF", 
     body: new URLSearchParams({ csrf }),
   });
   assert.equal(replay.status, 401);
+});
+
+test("container startup selects owner-only WhatsApp and a container bind address", () => {
+  assert.deepEqual(runtimeOptions({ DOT_CONTAINER: "1" }), { ownerOnly: true, host: "0.0.0.0" });
+  assert.deepEqual(runtimeOptions({}), { ownerOnly: false, host: "127.0.0.1" });
+});
+
+test("rate limits use only the last forwarded address from a trusted peer", async t => {
+  for (const trusted of [true, false]) {
+    const { base } = await fixture(t, { trustedProxies: new Set(trusted ? ["127.0.0.1"] : []) });
+    const register = async address => {
+      const response = await fetch(base + "/oauth/register", {
+        method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": address },
+        body: "{}",
+      });
+      await response.text();
+      return response.status;
+    };
+    for (let i = 1; i <= 10; i++) assert.notEqual(await register("192.0.2." + i + ", 192.0.2.50"), 429);
+    assert.equal(await register("192.0.2.60, 192.0.2.50"), 429);
+    assert.equal((await register("192.0.2.51")) === 429, !trusted);
+  }
 });

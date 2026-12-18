@@ -1,3 +1,5 @@
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { createServer } from "node:http";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -274,6 +276,14 @@ function parseCookies(header) {
     try { cookies[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim()); } catch {}
   }
   return cookies;
+}
+
+function rateLimitAddress(request, trustedProxies) {
+  const peer = request.socket.remoteAddress || "unknown";
+  if (!trustedProxies?.has(peer)) return peer;
+  // Only the final hop appended by the trusted proxy is authoritative.
+  const address = request.headers["x-forwarded-for"]?.split(",").at(-1).trim();
+  return isIP(address) ? address : peer;
 }
 
 function createRateLimiter(now = Date.now) {
@@ -709,7 +719,7 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
       }
       const url = new URL(request.url, auth.issuer);
       if (url.origin !== new URL(auth.issuer).origin) return sendJson(response, 400, { error: "invalid_request" });
-      const remote = request.socket.remoteAddress || "unknown";
+      const remote = rateLimitAddress(request, config.trustedProxies);
       const assets = {
         "/admin/assets/console.css": ["./console/console.css", "text/css; charset=utf-8"],
         "/admin/assets/console.js": ["./console/console.js", "text/javascript; charset=utf-8"],
@@ -964,37 +974,48 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
   return server;
 }
 
+export function runtimeOptions(env) {
+  const ownerOnly = env.DOT_CONTAINER === "1";
+  return { ownerOnly, host: ownerOnly ? "0.0.0.0" : "127.0.0.1" };
+}
+
 async function main() {
   const [{ WhatsAppBridge }, { EventSubscriptions }, { MetaBridge }, { MetaEventSubscriptions, SocialEventRouter }, { InstagramPrivateBridge }, { InstagramPrivateEvents }, { default: pino }] = await Promise.all([
     import("./bridge.mjs"), import("./events.mjs"), import("./meta-bridge.mjs"), import("./meta-events.mjs"), import("./instagram-private.mjs"), import("./instagram-private-events.mjs"), import("pino"),
   ]);
   const logger = pino({ level: process.env.LOG_LEVEL || "info", redact: { paths: ["req.headers.authorization", "authorization", "token", "qr", "adminToken"], censor: "[redacted]" } });
   const dataDir = process.env.DATA_DIR;
-  const bridge = new WhatsAppBridge({ dataDir, logger });
-  const metaBridge = new MetaBridge({
+  const { ownerOnly: container, host } = runtimeOptions(process.env);
+  const trustedProxies = new Set();
+  if (container && process.env.TRUSTED_PROXY) {
+    const addresses = await lookup(process.env.TRUSTED_PROXY, { family: 4, all: true });
+    for (const { address } of addresses) trustedProxies.add(address);
+  }
+  const bridge = new WhatsAppBridge({ dataDir, logger, ownerOnly: container });
+  const metaBridge = container ? null : new MetaBridge({
     dataDir,
     publicUrl: process.env.PUBLIC_URL,
     ownerIds: () => bridge.ownerIdentities.ownerIds,
   });
   const whatsappEvents = new EventSubscriptions({ dataDir, logger });
-  const instagramPrivateBridge = new InstagramPrivateBridge({ dataDir, ownerIds: () => bridge.ownerIdentities.ownerIds });
-  const events = new SocialEventRouter({
+  const instagramPrivateBridge = container ? null : new InstagramPrivateBridge({ dataDir, ownerIds: () => bridge.ownerIdentities.ownerIds });
+  const events = container ? whatsappEvents : new SocialEventRouter({
     whatsapp: whatsappEvents,
     instagram: new MetaEventSubscriptions({ dataDir, logger, platform: "instagram", canDeliver: (message) => metaBridge.canDeliver(message) }),
     facebook: new MetaEventSubscriptions({ dataDir, logger, platform: "facebook", canDeliver: (message) => metaBridge.canDeliver(message) }),
     instagramPrivate: new InstagramPrivateEvents({ dataDir, logger, canDeliver: (message) => instagramPrivateBridge.canDeliver(message) }),
   });
   bridge.on("message", (message) => { void whatsappEvents.publish(message).catch((error) => logger.error({ errorName: error?.name }, "event publish failed")); });
-  metaBridge.setMessagePublisher((message) => events.publishMeta(message));
-  instagramPrivateBridge.setMessagePublisher((message) => events.publishInstagramPrivate(message));
-  await Promise.all([bridge.start(), metaBridge.start(), instagramPrivateBridge.start()]);
+  metaBridge?.setMessagePublisher((message) => events.publishMeta(message));
+  instagramPrivateBridge?.setMessagePublisher((message) => events.publishInstagramPrivate(message));
+  await Promise.all([bridge.start(), metaBridge?.start(), instagramPrivateBridge?.start()]);
   await events.start();
-  const server = await createApp({ bridge, events, metaBridge, instagramPrivateBridge, config: { dataDir }, logger });
+  const server = await createApp({ bridge, events, metaBridge, instagramPrivateBridge, config: { dataDir, trustedProxies }, logger });
   const port = Number.parseInt(process.env.PORT || "4391", 10);
-  server.listen(port, "127.0.0.1", () => logger.info({ port, host: "127.0.0.1" }, "private WhatsApp MCP listening"));
+  server.listen(port, host, () => logger.info({ port, host }, "private WhatsApp MCP listening"));
   const shutdown = async () => {
     server.close();
-    await Promise.allSettled([events.stop(), metaBridge.stop(), instagramPrivateBridge.stop(), bridge.stop()]);
+    await Promise.allSettled([events.stop(), metaBridge?.stop(), instagramPrivateBridge?.stop(), bridge.stop()]);
   };
   process.once("SIGINT", () => { void shutdown(); });
   process.once("SIGTERM", () => { void shutdown(); });

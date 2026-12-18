@@ -1,0 +1,24 @@
+services:
+  dot:
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-coolify-proxy}
+      PUBLIC_URL: ${PUBLIC_URL:?HTTPS origin required}
+      OWNER_LID: ${OWNER_LID:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_TOKEN_FILE: ${ADMIN_TOKEN_FILE:-}
+    expose:
+      - "4391"
+    volumes:
+      - dot-data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      options:
+        max-size: "2m"
+        max-file: "3"
+volumes:
+  dot-data:

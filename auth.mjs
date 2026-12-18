@@ -109,7 +109,7 @@ function normalizeState(value) {
   return base;
 }
 
-async function readAdminToken(config) {
+export async function readAdminToken(config = {}) {
   if (config.adminToken) return String(config.adminToken).trim();
   const tokenFile = config.adminTokenFile || process.env.ADMIN_TOKEN_FILE;
   if (tokenFile) {

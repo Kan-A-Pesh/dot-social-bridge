@@ -699,6 +699,7 @@ export class WhatsAppBridge extends EventEmitter {
   constructor({
     dataDir,
     logger,
+    ownerOnly = false,
     maxMessages = 2000,
     retentionDays = 7,
     socketFactory,
@@ -717,6 +718,7 @@ export class WhatsAppBridge extends EventEmitter {
 
     this.dataDir = resolve(dataDir)
     this.authDir = join(this.dataDir, 'auth')
+    this.ownerOnly = ownerOnly
     this.ownerIdentitiesFile = join(this.dataDir, 'owner-identities.json')
     this.accessPolicyFile = join(this.dataDir, 'access-policy.json')
     this.logger = logger
@@ -1242,7 +1244,7 @@ export class WhatsAppBridge extends EventEmitter {
     if (!this.started || this.status !== 'connected' || !this.socket) {
       throw new Error('WhatsApp is not connected')
     }
-    this._validateGroupSendPolicy(chatId, idempotencyKey)
+    this._validateSendPolicy(chatId, idempotencyKey)
     const textHash = hashText(text)
     let entry = this.store.data.idempotency[idempotencyKey]
     if (entry && (
@@ -1299,7 +1301,7 @@ export class WhatsAppBridge extends EventEmitter {
     if (!this.started || this.status !== 'connected' || !this.socket) {
       throw new Error('WhatsApp is not connected')
     }
-    this._validateGroupSendPolicy(chatId, idempotencyKey)
+    this._validateSendPolicy(chatId, idempotencyKey)
     const imageHash = hashText(image)
     const captionHash = hashText(caption)
     let entry = this.store.data.idempotency[idempotencyKey]
@@ -1362,7 +1364,7 @@ export class WhatsAppBridge extends EventEmitter {
     if (!this.started || this.status !== 'connected' || !this.socket) {
       throw new Error('WhatsApp is not connected')
     }
-    this._validateGroupSendPolicy(chatId, idempotencyKey)
+    this._validateSendPolicy(chatId, idempotencyKey)
     let entry = this.store.data.idempotency[idempotencyKey]
     if (entry && (
       entry.chatId !== chatId
@@ -1470,7 +1472,10 @@ export class WhatsAppBridge extends EventEmitter {
       || this._replyReferenceIsBotMessage(chatId, message._replyTo)
   }
 
-  _validateGroupSendPolicy(chatId, idempotencyKey) {
+  _validateSendPolicy(chatId, idempotencyKey) {
+    if (this.ownerOnly && (!this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.has(chatId))) {
+      throw new Error('Only the verified owner can receive messages')
+    }
     if (this.ownerIdentities.mentionOnlyGroupIds.has(chatId) && !idempotencyKey.startsWith('dot-auto:')) {
       throw new Error('This group only allows verified automatic replies')
     }
@@ -1789,6 +1794,7 @@ export class WhatsAppBridge extends EventEmitter {
         : this.accessPolicy.privateRepliesAfter
       if (replyCutoff !== null && normalized.timestamp <= replyCutoff) continue
       const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
+      if (this.ownerOnly && (eventMessage.senderRole !== 'owner' || !eventMessage.replyAllowed)) continue
       this.emit('message', {
         ...eventMessage,
         media: eventMessage.media ? { ...eventMessage.media } : null

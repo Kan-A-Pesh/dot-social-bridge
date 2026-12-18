@@ -2849,3 +2849,57 @@ test('expires media at the retention deadline while idle and during restart', as
   await assert.rejects(restarted.getMedia({ chatId, messageId: 'offline' }), /unavailable/)
   await restarted.stop()
 })
+
+test('owner-only mode restricts manual sends and live events to the verified direct chat', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dot-owner-only-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const owner = '123456789@lid'
+  const other = '987654321@lid'
+  await writeFile(join(dir, 'owner-identities.json'), JSON.stringify({
+    version: 1, ownerIds: [owner], allowOwnerGroups: false, mentionOnlyGroupIds: []
+  }), { mode: 0o600 })
+  const { bridge, sockets, sentMessages } = createHarness(dir, { options: { ownerOnly: true } })
+  t.after(() => bridge.stop())
+  const events = []
+  bridge.on('message', message => events.push(message.chatId))
+  await bridge.start()
+  sockets[0].ev.emit('connection.update', { connection: 'open' })
+  for (const chatId of [other, '123456789@g.us']) {
+    await assert.rejects(bridge.sendText({ chatId, text: 'blocked', idempotencyKey: 'manual:blocked' }), /verified owner/)
+  }
+  await bridge.sendText({ chatId: owner, text: 'ok', idempotencyKey: 'manual:ok' })
+  assert.deepEqual(sentMessages.map(m => m.chatId), [owner])
+  sockets[0].ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [other, owner].map(remoteJid => ({
+      key: { remoteJid, id: 'incoming-' + remoteJid, fromMe: false },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: { conversation: 'hello' }
+    }))
+  })
+  await waitFor(() => events.includes(owner))
+  assert.deepEqual(events, [owner])
+})
+
+test('owner-only startup without an owner keeps pairing reads but blocks sends and events', async t => {
+  for (const empty of [true, false]) {
+    const dir = await mkdtemp(join(tmpdir(), 'dot-unpaired-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    if (empty) await writeFile(join(dir, 'owner-identities.json'), '{"version":1,"ownerIds":[]}', {mode:0o600})
+    const { bridge, sockets, sentMessages } = createHarness(dir, { options: { ownerOnly: true } })
+    t.after(() => bridge.stop())
+    const events = []
+    bridge.on('message', message => events.push(message))
+    await bridge.start()
+    sockets[0].ev.emit('connection.update', { connection: 'open' })
+    const chatId = '123456789@lid'
+    await bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid: chatId, id: 'pairing', fromMe: false },
+      messageTimestamp: Math.floor(Date.now() / 1000), message: { conversation: 'pair' }
+    }] })
+    assert.equal(bridge.store.data.messages.at(-1).id, 'pairing')
+    assert.deepEqual(events, [])
+    await assert.rejects(bridge.sendText({ chatId, text: 'blocked', idempotencyKey: 'manual:blocked' }), /verified owner/)
+    assert.deepEqual(sentMessages, [])
+  }
+})
