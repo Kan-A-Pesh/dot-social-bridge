@@ -2977,9 +2977,52 @@ test('feedback failures do not block responses and disconnect invalidates late p
   assert.deepEqual(states.at(-1), ['paused', owner])
   const next = await receive('next')
   next({ queued: 1 })
+  const beforeClose = states.length
   const late = await receive('late')
   socket.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } })
   late({ queued: 1 })
-  assert.deepEqual(states.at(-1), ['paused', owner])
+  assert.equal(states.length, beforeClose)
   assert.equal(bridge.feedback.size, 0)
+})
+
+test('WhatsApp feedback follows actual subscription queue acceptance', async t => {
+  const { EventSubscriptions } = await import('./events.mjs')
+  const { connectWhatsAppEvents } = await import('./server.mjs')
+  const { bridge, owner, reads, states, receive } = await feedbackHarness(t)
+  const dir = await mkdtemp(join(tmpdir(), 'dot-feedback-events-'))
+  const events = new EventSubscriptions({
+    dataDir: dir,
+    logger: silentLogger,
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async request => {
+      const { challenge } = JSON.parse(request.body)
+      return { status: 200, body: JSON.stringify({ challenge }) }
+    }
+  })
+  t.after(async () => {
+    await events.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  await events.start()
+  const publish = t.mock.method(events, 'publish')
+  connectWhatsAppEvents(bridge, events, silentLogger)
+
+  await receive('unmatched')
+  assert.equal((await publish.mock.calls[0].result).queued, 0)
+  assert.deepEqual(reads, [])
+  assert.deepEqual(states, [])
+
+  await events.subscribe({
+    name: 'whatsapp.message_received',
+    arguments: { chatIds: [owner] },
+    delivery: {
+      mode: 'webhook', url: 'https://hooks.example.test/events',
+      secret: 'whsec_' + Buffer.alloc(32, 251).toString('base64')
+    },
+    cursor: null
+  }, 'owner')
+  await receive('matched')
+  assert.equal((await publish.mock.calls[1].result).queued, 1)
+  assert.deepEqual(reads.map(key => key.id), ['matched'])
+  assert.deepEqual(states, [['composing', owner]])
 })

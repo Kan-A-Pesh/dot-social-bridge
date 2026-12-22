@@ -1719,7 +1719,7 @@ export class WhatsAppBridge extends EventEmitter {
       return
     }
     if (update?.connection !== 'close') return
-    this._clearFeedback()
+    this._clearFeedback({ disconnected: true })
 
     this.qr = null
     this.generation += 1
@@ -1789,15 +1789,15 @@ export class WhatsAppBridge extends EventEmitter {
     if (chat.pending.size === 0) this._clearChatFeedback(chatId, chat)
   }
 
-  _clearChatFeedback(chatId, chat) {
+  _clearChatFeedback(chatId, chat, { disconnected = false } = {}) {
     clearInterval(chat.interval)
     for (const timeout of chat.pending.values()) clearTimeout(timeout)
     this.feedback.delete(chatId)
-    void this._signal(() => this.socket.sendPresenceUpdate('paused', chatId))
+    if (!disconnected) void this._signal(() => this.socket.sendPresenceUpdate('paused', chatId))
   }
 
-  _clearFeedback() {
-    for (const [chatId, chat] of this.feedback) this._clearChatFeedback(chatId, chat)
+  _clearFeedback(options) {
+    for (const [chatId, chat] of this.feedback) this._clearChatFeedback(chatId, chat, options)
   }
 
   async _onMessages(upsert) {
