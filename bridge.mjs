@@ -736,6 +736,7 @@ export class WhatsAppBridge extends EventEmitter {
     this.account = null
     this.qr = null
     this.paired = false
+    this.feedback = new Map()
     this.socket = null
     this.authState = null
     this.saveCreds = null
@@ -792,6 +793,7 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   async stop() {
+    this._clearFeedback()
     this.started = false
     this.status = 'stopped'
     this.qr = null
@@ -964,6 +966,7 @@ export class WhatsAppBridge extends EventEmitter {
       next,
       this.ownerIdentities.ownerIds
     )
+    if (!this.accessPolicy.autoReplyEnabled) this._clearFeedback()
     return this.getConsoleState()
   }
 
@@ -1167,8 +1170,7 @@ export class WhatsAppBridge extends EventEmitter {
     }
 
     const operation = this.sendQueue.then(() => this._sendTextLocked({ chatId, text, idempotencyKey }))
-    this.sendQueue = operation.catch(() => {})
-    return operation
+    return this._trackSend(operation, chatId, idempotencyKey)
   }
 
   async sendImage({ chatId, imageBase64, caption = '', idempotencyKey } = {}) {
@@ -1189,8 +1191,7 @@ export class WhatsAppBridge extends EventEmitter {
       caption,
       idempotencyKey
     }))
-    this.sendQueue = operation.catch(() => {})
-    return operation
+    return this._trackSend(operation, chatId, idempotencyKey)
   }
 
   async sendMedia({ chatId, kind, data, mimetype, fileName, caption = '', idempotencyKey } = {}) {
@@ -1229,8 +1230,12 @@ export class WhatsAppBridge extends EventEmitter {
       idempotencyKey,
       requestHash
     }))
+    return this._trackSend(operation, chatId, idempotencyKey)
+  }
+
+  _trackSend(operation, chatId, idempotencyKey) {
     this.sendQueue = operation.catch(() => {})
-    return operation
+    return operation.finally(() => this._finishFeedback(chatId, idempotencyKey))
   }
 
   _reserveSend(entry) {
@@ -1714,6 +1719,7 @@ export class WhatsAppBridge extends EventEmitter {
       return
     }
     if (update?.connection !== 'close') return
+    this._clearFeedback()
 
     this.qr = null
     this.generation += 1
@@ -1745,7 +1751,57 @@ export class WhatsAppBridge extends EventEmitter {
     this.emit('status', this.getStatus())
   }
 
+  async _signal(action) {
+    try {
+      await action()
+    } catch (error) {
+      this._logError('WhatsApp feedback failed', error)
+    }
+  }
+
+  _beginFeedback(socket, key, timestamp) {
+    const chatId = key.remoteJid
+    const replyKey = `dot-auto:${key.id}`
+    if (!this.ownerOnly || !this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.has(chatId)
+      || GROUP_JID.test(chatId) || !socket || socket !== this.socket || this.status !== 'connected'
+      || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled
+      || timestamp <= (this.accessPolicy.privateRepliesAfter ?? -1)
+      || this.store.data.idempotency[replyKey]) return
+
+    let chat = this.feedback.get(chatId)
+    if (!chat) {
+      const refresh = () => this._signal(() => socket.sendPresenceUpdate('composing', chatId))
+      chat = { pending: new Map(), interval: setInterval(refresh, 5000), refresh }
+      this.feedback.set(chatId, chat)
+    }
+    if (chat.pending.has(replyKey)) return
+    const timeout = setTimeout(() => this._finishFeedback(chatId, replyKey), 120000)
+    chat.pending.set(replyKey, timeout)
+    void this._signal(() => socket.readMessages([key]))
+    void chat.refresh()
+  }
+
+  _finishFeedback(chatId, replyKey) {
+    const chat = this.feedback.get(chatId)
+    if (!chat?.pending.has(replyKey)) return
+    clearTimeout(chat.pending.get(replyKey))
+    chat.pending.delete(replyKey)
+    if (chat.pending.size === 0) this._clearChatFeedback(chatId, chat)
+  }
+
+  _clearChatFeedback(chatId, chat) {
+    clearInterval(chat.interval)
+    for (const timeout of chat.pending.values()) clearTimeout(timeout)
+    this.feedback.delete(chatId)
+    void this._signal(() => this.socket.sendPresenceUpdate('paused', chatId))
+  }
+
+  _clearFeedback() {
+    for (const [chatId, chat] of this.feedback) this._clearChatFeedback(chatId, chat)
+  }
+
   async _onMessages(upsert) {
+    const socket = this.socket
     if (upsert?.type !== 'notify' || !Array.isArray(upsert.messages)) return
     for (const raw of upsert.messages) {
       const chatId = raw?.key?.remoteJid
@@ -1795,9 +1851,12 @@ export class WhatsAppBridge extends EventEmitter {
       if (replyCutoff !== null && normalized.timestamp <= replyCutoff) continue
       const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
       if (this.ownerOnly && (eventMessage.senderRole !== 'owner' || !eventMessage.replyAllowed)) continue
+      const key = { ...raw.key }
       this.emit('message', {
         ...eventMessage,
         media: eventMessage.media ? { ...eventMessage.media } : null
+      }, ({ queued }) => {
+        if (queued > 0) this._beginFeedback(socket, key, normalized.timestamp)
       })
     }
   }

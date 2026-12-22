@@ -1005,7 +1005,9 @@ async function main() {
     facebook: new MetaEventSubscriptions({ dataDir, logger, platform: "facebook", canDeliver: (message) => metaBridge.canDeliver(message) }),
     instagramPrivate: new InstagramPrivateEvents({ dataDir, logger, canDeliver: (message) => instagramPrivateBridge.canDeliver(message) }),
   });
-  bridge.on("message", (message) => { void whatsappEvents.publish(message).catch((error) => logger.error({ errorName: error?.name }, "event publish failed")); });
+  bridge.on("message", (message, onPublished) => {
+    void whatsappEvents.publish(message).then(onPublished).catch((error) => logger.error({ errorName: error?.name }, "event publish failed"));
+  });
   metaBridge?.setMessagePublisher((message) => events.publishMeta(message));
   instagramPrivateBridge?.setMessagePublisher((message) => events.publishInstagramPrivate(message));
   await Promise.all([bridge.start(), metaBridge?.start(), instagramPrivateBridge?.start()]);
