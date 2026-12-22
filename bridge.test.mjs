@@ -2903,3 +2903,126 @@ test('owner-only startup without an owner keeps pairing reads but blocks sends a
     assert.deepEqual(sentMessages, [])
   }
 })
+
+async function feedbackHarness(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dot-feedback-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const owner = '123456789@lid'
+  await writeFile(join(dir, 'owner-identities.json'), JSON.stringify({
+    version: 1, ownerIds: [owner], allowOwnerGroups: false, mentionOnlyGroupIds: []
+  }), { mode: 0o600 })
+  const { bridge, sockets } = createHarness(dir, { options: { ownerOnly: true } })
+  await bridge.start()
+  t.after(() => bridge.stop())
+  const socket = sockets[0]
+  socket.ev.emit('connection.update', { connection: 'open' })
+  const reads = []
+  const states = []
+  socket.readMessages = async ([key]) => reads.push(key)
+  socket.sendPresenceUpdate = async (state, jid) => states.push([state, jid])
+  const publications = new Map()
+  bridge.on('message', (message, published) => publications.set(message.id, published))
+  async function receive(id, remoteJid = owner) {
+    await bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid, id, fromMe: false },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: { conversation: 'hello' }
+    }] })
+    return publications.get(id)
+  }
+  return { bridge, socket, owner, reads, states, receive }
+}
+
+test('feedback requires a queued owner message and tracks overlapping replies independently', async t => {
+  const { bridge, owner, reads, states, receive } = await feedbackHarness(t)
+  assert.equal(await receive('other', '987654321@lid'), undefined)
+  const filtered = await receive('filtered')
+  filtered({ queued: 0 })
+  const first = await receive('first')
+  assert.deepEqual([reads, states], [[], []])
+  first({ queued: 1 })
+  first({ queued: 1 })
+  assert.deepEqual(reads, [{ remoteJid: owner, id: 'first', fromMe: false }])
+  assert.deepEqual(states, [['composing', owner]])
+  const second = await receive('second')
+  second({ queued: 2 })
+  await bridge.sendText({ chatId: owner, text: 'one', idempotencyKey: 'dot-auto:first' })
+  assert.equal(states.at(-1)[0], 'composing')
+  await bridge.sendMedia({ chatId: owner, kind: 'document', fileName: 'example.pdf',
+    mimetype: 'application/pdf', data: Buffer.from('test'), idempotencyKey: 'dot-auto:second' })
+  assert.deepEqual(states.at(-1), ['paused', owner])
+  assert.equal(bridge.feedback.size, 0)
+})
+
+test('typing refreshes every five seconds and expires after two minutes', async t => {
+  const { states, receive, owner } = await feedbackHarness(t)
+  const published = await receive('slow')
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  published({ queued: 1 })
+  t.mock.timers.tick(5000)
+  assert.deepEqual(states, [['composing', owner], ['composing', owner]])
+  t.mock.timers.tick(115000)
+  assert.deepEqual(states.at(-1), ['paused', owner])
+  const count = states.length
+  t.mock.timers.tick(10000)
+  assert.equal(states.length, count)
+})
+
+test('feedback failures do not block responses and disconnect invalidates late publications', async t => {
+  const { bridge, socket, owner, states, receive } = await feedbackHarness(t)
+  socket.readMessages = async () => { throw new Error('unavailable') }
+  const first = await receive('failed-read')
+  first({ queued: 1 })
+  await bridge.sendText({ chatId: owner, text: 'ok', idempotencyKey: 'dot-auto:failed-read' })
+  assert.deepEqual(states.at(-1), ['paused', owner])
+  const next = await receive('next')
+  next({ queued: 1 })
+  const beforeClose = states.length
+  const late = await receive('late')
+  socket.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } })
+  late({ queued: 1 })
+  assert.equal(states.length, beforeClose)
+  assert.equal(bridge.feedback.size, 0)
+})
+
+test('WhatsApp feedback follows actual subscription queue acceptance', async t => {
+  const { EventSubscriptions } = await import('./events.mjs')
+  const { connectWhatsAppEvents } = await import('./server.mjs')
+  const { bridge, owner, reads, states, receive } = await feedbackHarness(t)
+  const dir = await mkdtemp(join(tmpdir(), 'dot-feedback-events-'))
+  const events = new EventSubscriptions({
+    dataDir: dir,
+    logger: silentLogger,
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async request => {
+      const { challenge } = JSON.parse(request.body)
+      return { status: 200, body: JSON.stringify({ challenge }) }
+    }
+  })
+  t.after(async () => {
+    await events.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  await events.start()
+  const publish = t.mock.method(events, 'publish')
+  connectWhatsAppEvents(bridge, events, silentLogger)
+
+  await receive('unmatched')
+  assert.equal((await publish.mock.calls[0].result).queued, 0)
+  assert.deepEqual(reads, [])
+  assert.deepEqual(states, [])
+
+  await events.subscribe({
+    name: 'whatsapp.message_received',
+    arguments: { chatIds: [owner] },
+    delivery: {
+      mode: 'webhook', url: 'https://hooks.example.test/events',
+      secret: 'whsec_' + Buffer.alloc(32, 251).toString('base64')
+    },
+    cursor: null
+  }, 'owner')
+  await receive('matched')
+  assert.equal((await publish.mock.calls[1].result).queued, 1)
+  assert.deepEqual(reads.map(key => key.id), ['matched'])
+  assert.deepEqual(states, [['composing', owner]])
+})

@@ -979,6 +979,12 @@ export function runtimeOptions(env) {
   return { ownerOnly, host: ownerOnly ? "0.0.0.0" : "127.0.0.1" };
 }
 
+export function connectWhatsAppEvents(bridge, whatsappEvents, logger) {
+  bridge.on("message", (message, onPublished) => {
+    void whatsappEvents.publish(message).then(onPublished).catch((error) => logger.error({ errorName: error?.name }, "event publish failed"));
+  });
+}
+
 async function main() {
   const [{ WhatsAppBridge }, { EventSubscriptions }, { MetaBridge }, { MetaEventSubscriptions, SocialEventRouter }, { InstagramPrivateBridge }, { InstagramPrivateEvents }, { default: pino }] = await Promise.all([
     import("./bridge.mjs"), import("./events.mjs"), import("./meta-bridge.mjs"), import("./meta-events.mjs"), import("./instagram-private.mjs"), import("./instagram-private-events.mjs"), import("pino"),
@@ -1005,7 +1011,7 @@ async function main() {
     facebook: new MetaEventSubscriptions({ dataDir, logger, platform: "facebook", canDeliver: (message) => metaBridge.canDeliver(message) }),
     instagramPrivate: new InstagramPrivateEvents({ dataDir, logger, canDeliver: (message) => instagramPrivateBridge.canDeliver(message) }),
   });
-  bridge.on("message", (message) => { void whatsappEvents.publish(message).catch((error) => logger.error({ errorName: error?.name }, "event publish failed")); });
+  connectWhatsAppEvents(bridge, whatsappEvents, logger);
   metaBridge?.setMessagePublisher((message) => events.publishMeta(message));
   instagramPrivateBridge?.setMessagePublisher((message) => events.publishInstagramPrivate(message));
   await Promise.all([bridge.start(), metaBridge?.start(), instagramPrivateBridge?.start()]);
