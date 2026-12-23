@@ -3180,16 +3180,17 @@ test('temporary group lookup failures retry through the queue and deliver only o
   connectWhatsAppEvents(bridge, queue, silentLogger)
   const lookup = bridge.socket.groupMetadata.bind(bridge.socket)
   let attempts = 0
-  let offline = true
   bridge.socket.groupMetadata = async id => {
     attempts++
-    if (offline) throw new Error('Temporary failure')
-    return lookup(id)
+    if (attempts === 1) throw new Error('Temporary failure')
+    const metadata = await lookup(id)
+    if (attempts === 2) bridge.status = 'reconnecting'
+    return metadata
   }
   await receive('retry', a, mention)
-  await waitFor(() => attempts >= 2)
+  await waitFor(() => bridge.status === 'reconnecting')
   assert.deepEqual(deliveries, [])
-  offline = false
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
   await waitFor(() => deliveries.length === 1 && queue.queue.length === 0)
   await receive('retry', a, mention)
   assert.deepEqual(deliveries, ['retry'])
@@ -3206,8 +3207,11 @@ test('queued mentions resolve bot aliases again after a restart', async t => {
   assert.equal(events.length, 1)
   await bridge.stop()
   await bridge.start()
-  bridge.socket.signalRepository = repository
   bridge.socket.ev.emit('connection.update', { connection: 'open' })
-  assert.equal(await bridge.canDeliver({ ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }), true)
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async () => { throw new Error('Alias unavailable') } } }
+  await assert.rejects(bridge.canDeliver(event), /Alias unavailable/)
+  bridge.socket.signalRepository = repository
+  assert.equal(await bridge.canDeliver(event), true)
   await send(group, 'alias')
 })

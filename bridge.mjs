@@ -1054,8 +1054,9 @@ export class WhatsAppBridge extends EventEmitter {
     if (!GROUP_JID.test(message.chatId) || this._mentionedJidsIncludeBot(message._mentionedJids)) return
     const socket = this.socket
     this._refreshBotIdentitySeeds()
-    const aliases = await this._identityAliases(this.botIdentityIds)
-    if (socket === this.socket) this.botIdentityIds = aliases
+    const aliases = await this._identityAliases(this.botIdentityIds, { propagateFailure: true })
+    if (socket !== this.socket) throw new Error('WhatsApp connection changed during alias lookup')
+    this.botIdentityIds = aliases
   }
 
   async _currentParticipants(message) {
@@ -1065,10 +1066,13 @@ export class WhatsAppBridge extends EventEmitter {
     const socket = this.socket
     if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
     const metadata = await socket.groupMetadata(message.chatId)
+    if (socket !== this.socket || this.status !== 'connected') {
+      throw new Error('WhatsApp connection changed during membership lookup')
+    }
     if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
     const ids = new Set(metadata.participants.flatMap(p => [p?.id, p?.lid, p?.phoneNumber])
       .map(normalizeIdentityJid).filter(Boolean))
-    return socket === this.socket && this.status === 'connected' && this._conversationAllows(message)
+    return this._conversationAllows(message)
       && ids.has(normalizeIdentityJid(message.senderId)) && [...this.botIdentityIds].some(id => ids.has(id))
   }
 
@@ -1639,7 +1643,7 @@ export class WhatsAppBridge extends EventEmitter {
     }
   }
 
-  async _identityAliases(sourceIds) {
+  async _identityAliases(sourceIds, { propagateFailure = false } = {}) {
     const aliases = new Set([...sourceIds].map(normalizeIdentityJid).filter(Boolean))
     const mapping = this.socket?.signalRepository?.lidMapping
     for (const identity of [...aliases]) {
@@ -1649,7 +1653,8 @@ export class WhatsAppBridge extends EventEmitter {
           : await mapping?.getLIDForPN?.(identity)
         const normalized = normalizeIdentityJid(mapped)
         if (normalized) aliases.add(normalized)
-      } catch {
+      } catch (error) {
+        if (propagateFailure) throw error
         // Missing identity aliases fail closed; exact IDs can still match.
       }
     }
