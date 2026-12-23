@@ -452,6 +452,7 @@ export class EventSubscriptions {
         await this.#persistDrainState();
         return true;
       }
+      delete item.checkUntil;
     }
 
     const body = JSON.stringify(item.event);

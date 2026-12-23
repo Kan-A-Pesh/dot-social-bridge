@@ -808,3 +808,38 @@ test("container membership retry deadline survives restart and expires without s
   assert.equal(restored.queue.length, 0);
   assert.equal(deliveries, 0);
 });
+
+test("verified group delivery retries a 503 past the old membership deadline", async t => {
+  let now = Date.now();
+  let checks = 0;
+  let sends = 0;
+  const ctx = await fixture({
+    exactChatOnly: true, retryBaseMs: 5, now: () => now,
+    canDeliver: async () => {
+      if (++checks === 1) throw new Error("offline");
+      return true;
+    },
+    transport: request => {
+      if (JSON.parse(request.body).type === "verification") return echoVerification(request);
+      if (++sends === 1) {
+        now += 11000;
+        return { status: 503, body: "" };
+      }
+      return { status: 204, body: "" };
+    },
+  });
+  t.after(() => ctx.cleanup());
+  const { manager } = ctx;
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message({ chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  now += 290000;
+  await waitUntil(() => manager.queue[0]?.attempts === 1);
+  now += 10;
+  await waitUntil(() => manager.queue.length === 0);
+  assert.equal(sends, 2);
+  assert.equal(checks, 3);
+  assert.equal(manager.health.failedDeliveries, 0);
+  assert.equal(manager.health.lastDeliveryError, null);
+});
