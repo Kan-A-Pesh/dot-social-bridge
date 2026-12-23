@@ -247,7 +247,7 @@
     elements.configForm.querySelectorAll('button').forEach((control) => { control.disabled = isBusy() })
     elements.userForm.querySelectorAll('button, select').forEach((control) => { control.disabled = isBusy() })
     if (!isBusy() && editingUser?.actorIsOwner) elements.userForm.elements.level.disabled = true
-    setBadge(elements.permissionsStatus, `${snapshot.users.length} users · ${snapshot.groups.length} groups`, 'neutral')
+    setBadge(elements.permissionsStatus, `Users: ${snapshot.users.length} · Groups: ${snapshot.groups.length}`, 'neutral')
   }
 
   async function refresh({ announce = false } = {}) {

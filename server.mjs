@@ -887,7 +887,7 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
       if (request.method === "GET" && url.pathname === "/oauth/authorize") {
         if (!rateLimit(`${remote}:authorize`, 30, 60_000)) return sendHtml(response, 429, page("Try again later", "<h1>Try again later</h1>"));
         const { csrf, request: authorization } = await auth.beginAuthorization(Object.fromEntries(url.searchParams));
-        const scopes = authorization.scopes.map(escapeHtml).join("、");
+        const scopes = authorization.scopes.map(escapeHtml).join(", ");
         const callbackOrigin = new URL(authorization.redirectUri).origin;
         return sendHtml(response, 200, page("Authorize messaging access", `<h1>Authorize private messaging access</h1><div class="card"><p>Requested permissions: ${scopes}</p><p>If you authorize access, the connected app can read data or send messages within the permissions listed above.</p></div><form method="post" action="/oauth/authorize"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>Admin password<input name="admin_token" type="password" required autocomplete="current-password"></label><button type="submit">Allow access</button></form>`), { formActionOrigins: [callbackOrigin] });
       }

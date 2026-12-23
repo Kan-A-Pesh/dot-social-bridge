@@ -116,7 +116,7 @@ function instagramPrivatePermissions() {
       <div><p class="eyebrow">Instagram · instagrapi</p><h2 id="instagram-private-permissions-title">Private connection permissions</h2><p class="supporting-text">Private connection IDs are managed separately from official Instagram IGSIDs.</p></div>
       <span class="status-badge status-neutral" data-instagram-private-permissions-status>Loading</span>
     </div>
-    <div class="table-scroll" tabindex="0" aria-label="Instagram Private connection permissions, scroll horizontally">
+    <div class="table-scroll" tabindex="0" aria-label="Instagram private connection permissions, scroll horizontally">
       <table><thead><tr><th scope="col">User</th><th scope="col">Private user ID</th><th scope="col">Level</th><th scope="col">Owner link</th><th scope="col" class="actions-column">Edit</th></tr></thead><tbody data-instagram-private-users></tbody></table>
     </div>
     <p class="empty-state" data-instagram-private-users-empty hidden>No users have been detected yet.</p>
