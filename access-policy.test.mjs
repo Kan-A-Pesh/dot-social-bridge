@@ -186,3 +186,24 @@ test('computes owner, group, configured user, outgoing, and invalid-policy permi
   assert.equal(invalid.privateDataAllowed, false)
   assert.equal(invalid.managePermissionsAllowed, false)
 })
+
+test('conversation grants reject mixed audiences and malformed allowlists', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'conversation-policy-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'access-policy.json')
+  const group = '4321000@g.us'
+  for (const [id, rule] of [
+    [group, { mode: 'all', after: 0 }],
+    [group, { mode: 'all', after: 1, members: [] }],
+    [group, { mode: 'selected', after: 1, members: [group] }],
+    [group, { mode: 'selected', after: 1, members: ['Alice'] }],
+    [group, { mode: 'private', after: 1 }],
+    ['111111@lid', { mode: 'all', after: 1 }],
+    ['111111@lid', { mode: 'private', after: 1, owner: true }]
+  ]) {
+    await writeFile(file, JSON.stringify({ version: 1, conversations: { [id]: rule } }), { mode: 0o600 })
+    const policy = await loadAccessPolicy(file)
+    assert.equal(policy.valid, false)
+    assert.equal(policy.conversations.size, 0)
+  }
+})

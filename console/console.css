@@ -935,3 +935,42 @@ footer {
     width: 100%;
   }
 }
+
+.conversation-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+
+.conversation-row fieldset,
+.conversation-row details {
+  grid-column: 1 / -1;
+  min-width: 0;
+  border: 0;
+  overflow-wrap: anywhere;
+}
+
+.conversation-row fieldset label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+}
+
+.conversation-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.conversation-row details p {
+  user-select: all;
+  line-height: 1.6;
+}
+
+@media (max-width: 760px) {
+  .conversation-row { grid-template-columns: minmax(0, 1fr); }
+}

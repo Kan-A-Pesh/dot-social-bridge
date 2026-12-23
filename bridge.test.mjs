@@ -3026,3 +3026,126 @@ test('WhatsApp feedback follows actual subscription queue acceptance', async t =
   assert.deepEqual(reads.map(key => key.id), ['matched'])
   assert.deepEqual(states, [['composing', owner]])
 })
+
+async function conversationFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dot-conversations-'))
+  const owner = '123456789@lid'
+  const bot = '85255551234@s.whatsapp.net'
+  const group = '4321000@g.us'
+  const a = '111111@lid', b = '222222@lid', observer = '333333@lid'
+  const members = new Set([a, b, observer, bot])
+  await writeFile(join(dir, 'owner-identities.json'), JSON.stringify({ version: 1, ownerIds: [owner] }), { mode: 0o600 })
+  const { bridge, sockets, sentMessages } = createHarness(dir, {
+    options: { ownerOnly: true },
+    groupMetadata: id => ({ id, participants: [...members].map(id => ({ id })) })
+  })
+  await bridge.start()
+  t.after(async () => {
+    await bridge.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  sockets[0].ev.emit('connection.update', { connection: 'open' })
+  const events = []
+  bridge.on('message', message => events.push(message))
+  const mention = { mentionedJid: [bot] }
+  const receive = (id, participant, contextInfo = {}, remoteJid = group, messageTimestamp = Date.now() + 1000) =>
+    bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid, participant, id, fromMe: false }, pushName: 'Même nom',
+      messageTimestamp, message: { extendedTextMessage: { text: id, contextInfo } }
+    }] })
+  const configure = (chatId, mode, members) => bridge.updateConsoleSettings({
+    revision: bridge.getConsoleState().revision, action: 'save-conversation', chatId, mode, members
+  })
+  const send = (chatId, id) => bridge.sendText({ chatId, text: 'réponse', idempotencyKey: 'dot-auto:' + id })
+  for (const actor of [a, b, observer]) await receive('initial-' + actor, actor, mention)
+  assert.deepEqual(events, [])
+  return { bridge, events, group, owner, bot, a, b, observer, members, receive, configure, send, sentMessages, mention }
+}
+
+test('selected group members can mention Dot without owner, observers supply context only', async t => {
+  const { bridge, events, group, owner, bot, a, b, observer, receive, configure, send, sentMessages, mention } = await conversationFixture(t)
+  await assert.rejects(configure(group, 'selected', []))
+  await assert.rejects(configure(group, 'selected', [a, a]))
+  await assert.rejects(configure(group, 'selected', [owner]))
+  await assert.rejects(configure(group, 'private'))
+  await configure(group, 'selected', [a, b])
+  await assert.rejects(send(group, 'initial-' + a))
+  await receive('private', owner, {}, owner)
+  await receive('other-group', a, mention, '555555@g.us')
+  await receive('not-a-mention @Dot', a)
+  await receive('all', a, { ...mention, nonJidMentions: 1 })
+  await receive('observer', observer, mention)
+  await receive('old', a, mention, group, Date.now() - 60000)
+  await receive('question', a, mention)
+  assert.deepEqual(events.map(m => m.id), ['private', 'question'])
+  assert.equal(events[1].permission.privateDataAllowed, false)
+  assert.equal(events[1].senderRole, 'untrusted')
+  await assert.rejects(bridge.getMessages({ chatId: group }))
+  await assert.rejects(bridge.getMessages({ chatId: owner, sourceMessageId: 'question' }))
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'observer' }))
+  const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'question' })
+  assert.ok(context.every(m => m.chatId === group && !('_activation' in m)))
+  assert.deepEqual(context.filter(m => m.replyAllowed).map(m => m.id), ['question'])
+  assert.ok(context.some(m => m.id === 'observer'))
+  assert.deepEqual(bridge.listChats().map(c => c.id), [owner])
+  await assert.rejects(send(group, 'observer'))
+  await assert.rejects(send(group, 'all'))
+  await assert.rejects(bridge.sendText({ chatId: group, text: 'x', idempotencyKey: 'manual' }))
+  await send(group, 'question')
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'question' }))
+  await receive('quote', b, { stanzaId: sentMessages[0].options.messageId, participant: bot })
+  await receive('next', b, mention)
+  assert.deepEqual(events.map(m => m.id), ['private', 'question', 'next'])
+  const args = { chatId: group, sourceMessageId: 'next', limit: 2 }
+  assert.deepEqual((await bridge.getMessages(args)).map(m => m.id), ['next', 'quote'])
+  assert.ok((await bridge.getMessages({ ...args, limit: 20, before: 'quote' })).some(m => m.direction === 'outgoing'))
+  await send(group, 'next')
+  assert.deepEqual(sentMessages.map(m => m.chatId), [group, group])
+})
+
+test('membership and admin revocation block queued events, context and sends', async t => {
+  const { bridge, events, group, bot, a, observer, members, receive, configure, send, mention } = await conversationFixture(t)
+  await configure(group, 'all')
+  await receive('allowed', observer, mention)
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  assert.equal(await bridge.canDeliver(event), true)
+  members.delete(observer)
+  assert.equal(await bridge.canDeliver(event), false)
+  await assert.rejects(send(group, 'allowed'))
+  members.add(observer)
+  members.delete(bot)
+  await receive('missing', a, mention)
+  assert.equal(events.length, 1)
+  members.add(bot)
+  await assert.rejects(send(group, 'missing'))
+  await configure(group, 'off')
+  assert.equal(await bridge.canDeliver(event), false)
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'allowed' }))
+  await assert.rejects(send(group, 'allowed'))
+  await configure(group, 'selected', [a])
+  await assert.rejects(send(group, 'allowed'))
+})
+
+test('private permission stays independent of group membership and survives restart', async t => {
+  const { bridge, events, group, a, b, receive, configure, send, mention } = await conversationFixture(t)
+  await configure(group, 'selected', [a])
+  await receive('ignored', a, {}, a)
+  await receive('also-ignored', b, {}, b)
+  await configure(b, 'private')
+  await bridge.stop()
+  await bridge.start()
+  bridge._onConnectionUpdate({ connection: 'open' }, bridge.generation)
+  await receive('silent', b, mention)
+  await receive('dm', b, {}, b)
+  assert.deepEqual(events.map(m => m.id), ['dm'])
+  assert.equal(events[0].permission.privateDataAllowed, false)
+  await assert.rejects(send(b, 'also-ignored'))
+  await assert.rejects(send(group, 'dm'))
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'dm' }))
+  const context = await bridge.getMessages({ chatId: b, sourceMessageId: 'dm' })
+  assert.ok(context.every(m => m.chatId === b))
+  await send(b, 'dm')
+  await configure(b, 'off')
+  await receive('ignored-after', b, {}, b)
+  assert.equal(events.length, 1)
+})

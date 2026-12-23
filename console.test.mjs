@@ -115,3 +115,16 @@ test("validation errors rotate CSRF for retry and hide private errors", async (t
   assert.equal(retried.status, 200);
   assert.equal(writes.length, 1);
 });
+
+test("admin accepts a per-chat allowlist but never a client-supplied activation time", async t => {
+  const { get, post, writes, base, cookie } = await fixture(t);
+  const html = await (await fetch(base + "/admin", { headers: { cookie } })).text();
+  assert.match(html, /Groupes et conversations privées/);
+  const { csrf, revision } = await (await get()).json();
+  const change = { revision, action: "save-conversation", chatId: "123456@g.us", mode: "selected", members: ["111111@lid"] };
+  const saved = await post({ csrf, ...change });
+  assert.equal(saved.status, 200);
+  const next = await saved.json();
+  assert.equal((await post({ ...change, csrf: next.csrf, revision: next.revision, after: 1 })).status, 400);
+  assert.deepEqual(writes, [change]);
+});

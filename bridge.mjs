@@ -5,6 +5,7 @@ import { chmod, mkdir, open, readFile, readdir, rename, unlink, writeFile } from
 import { join, resolve } from 'node:path'
 
 import {
+  validConversation,
   accessPolicyRevision,
   loadAccessPolicy,
   normalizeTransportJid,
@@ -754,6 +755,7 @@ export class WhatsAppBridge extends EventEmitter {
       valid: true,
       userLevels: new Map(),
       userProfiles: new Map(),
+      conversations: new Map(),
       roomLevels: new Map(),
       autoReplyEnabled: true,
       groupRepliesAfter: null,
@@ -897,8 +899,33 @@ export class WhatsAppBridge extends EventEmitter {
       },
       users,
       groups,
+      ...(this.ownerOnly ? { whatsappConversations: this._consoleConversations() } : {}),
       revision: accessPolicyRevision(this.accessPolicy)
     }
+  }
+
+  _consoleConversations() {
+    const { conversations, userProfiles } = this.accessPolicy
+    const chats = new Map()
+    for (const id of new Set([...Object.keys(this.store.data.chats), ...conversations.keys()])) {
+      if (this.ownerIdentities.ownerIds.has(id) || !(GROUP_JID.test(id) || normalizeIdentityJid(id))) continue
+      const rule = conversations.get(id)
+      chats.set(id, {
+        id, name: this.store.data.chats[id]?.name || userProfiles.get(id)?.displayName || id,
+        group: GROUP_JID.test(id), mode: rule?.mode ?? 'off',
+        selected: [...(rule?.members ?? [])], participants: new Map()
+      })
+    }
+    for (const message of this.store.data.messages) {
+      const chat = chats.get(message.chatId)
+      const sender = normalizeIdentityJid(message.senderId)
+      if (!chat?.group || !sender || message.fromMe || chat.participants.has(sender)) continue
+      chat.participants.set(sender, userProfiles.get(sender)?.displayName || message.pushName || '')
+    }
+    return [...chats.values()].map(chat => {
+      for (const id of chat.selected) if (!chat.participants.has(id)) chat.participants.set(id, '')
+      return { ...chat, participants: [...chat.participants].map(([id, name]) => ({ id, name })) }
+    })
   }
 
   async updateConsoleSettings(settings = {}) {
@@ -907,7 +934,7 @@ export class WhatsAppBridge extends EventEmitter {
     return operation
   }
 
-  async _updateConsoleSettingsLocked({ revision, action, user, userId, enabled, chatId, level } = {}) {
+  async _updateConsoleSettingsLocked({ revision, action, user, userId, enabled, chatId, level, mode, members } = {}) {
     if (!this.started) throw consoleError('WhatsApp bridge is not started', 503)
     if (!this.accessPolicy.valid) throw consoleError('Access policy is invalid', 409)
     if (typeof revision !== 'string' || revision !== accessPolicyRevision(this.accessPolicy)) {
@@ -952,6 +979,21 @@ export class WhatsAppBridge extends EventEmitter {
         next.privateRepliesAfter = activation
       }
       next.autoReplyEnabled = enabled
+    } else if (action === 'save-conversation' && this.ownerOnly) {
+      const chat = this._consoleConversations().find(item => item.id === chatId)
+      if (!chat) throw consoleError('Conversation inconnue')
+      next.conversations = new Map(next.conversations)
+      if (mode === 'off') {
+        next.conversations.delete(chatId)
+      } else {
+        if (!this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.size) throw consoleError('Propriétaire requis', 403)
+        const rule = { mode, after: Date.now(), members }
+        const known = new Set(chat.participants.map(item => item.id))
+        if (!validConversation(chatId, rule) || members?.some(id => !known.has(id))) {
+          throw consoleError('Sélection de participants invalide')
+        }
+        next.conversations.set(chatId, rule)
+      }
     } else if (action === 'save-group') {
       const id = normalizeTransportJid(chatId)
       if (!id || !GROUP_JID.test(id)) throw consoleError('chatId must be a WhatsApp group JID')
@@ -971,13 +1013,82 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   listChats({ limit = 50 } = {}) {
-    return this.store.listChats(parseLimit(limit, 50, 200))
+    const count = parseLimit(limit, 50, 200)
+    if (!this.ownerOnly) return this.store.listChats(count)
+    return this.store.listChats(this.store.maxChats).filter(chat => this._canReadDirect(chat.id)).slice(0, count)
   }
 
-  getMessages({ chatId, limit = 30, before } = {}) {
+  _canReadDirect(chatId) {
+    // Bootstrap reads identify the first owner. Removing the owner must not expose managed chats.
+    if (!this.ownerIdentities.valid || GROUP_JID.test(chatId)) return false
+    return this.ownerIdentities.ownerIds.has(chatId)
+      || (!this.ownerIdentities.ownerIds.size && !this.accessPolicy.conversations.size && this.accessPolicy.valid)
+  }
+
+  getMessages({ chatId, limit = 30, before, sourceMessageId } = {}) {
     assertChatId(chatId)
+    if (this.ownerOnly && (sourceMessageId !== undefined || !this._canReadDirect(chatId))) {
+      return this._conversationContext(chatId, sourceMessageId, limit, before)
+    }
     return this.store.getMessages(chatId, parseLimit(limit, 30, 200), before)
       .map((message) => this._messageView(message))
+  }
+
+  // The container never grants owner privileges through a conversation rule.
+  _conversationAllows(message) {
+    const { chatId, senderId, timestamp } = message
+    const rule = this.accessPolicy.conversations.get(chatId)
+    if (!this.ownerOnly || !this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.size
+      || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled || !rule
+      || message.fromMe !== false || message.direction !== 'incoming'
+      || message._activation !== rule.after || timestamp <= rule.after
+      || timestamp <= Date.now() - this.store.retentionMs) return false
+    if (rule.mode === 'private') return senderId === chatId && timestamp > (this.accessPolicy.privateRepliesAfter ?? 0)
+    const actor = normalizeIdentityJid(senderId)
+    return !!actor && timestamp > (this.accessPolicy.groupRepliesAfter ?? 0)
+      && (rule.mode === 'all' || rule.members.includes(actor))
+      && this._groupMessageAddressesBot(chatId, message)
+  }
+
+  async _currentParticipants(message) {
+    if (!this._conversationAllows(message)) return false
+    if (!GROUP_JID.test(message.chatId)) return true
+    const socket = this.socket
+    if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
+    const metadata = await socket.groupMetadata(message.chatId)
+    if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
+    const ids = new Set(metadata.participants.flatMap(p => [p?.id, p?.lid, p?.phoneNumber])
+      .map(normalizeIdentityJid).filter(Boolean))
+    return socket === this.socket && this.status === 'connected' && this._conversationAllows(message)
+      && ids.has(normalizeIdentityJid(message.senderId)) && [...this.botIdentityIds].some(id => ids.has(id))
+  }
+
+  async _conversationContext(chatId, sourceMessageId, limit, before) {
+    if (!sourceMessageId || this.ownerIdentities.ownerIds.has(chatId)) throw new Error('Conversation context unavailable')
+    const source = this.store.data.messages.find(item => item.chatId === chatId && item.id === sourceMessageId)
+    if (!source || !await this._currentParticipants(source) || !this._conversationAllows(source)
+      || this.store.data.idempotency[`dot-auto:${source.id}`]?.status === 'sent') {
+      throw new Error('Conversation context unavailable')
+    }
+    const count = parseLimit(limit, 30, 200)
+    const messages = before
+      ? this.store.getMessages(chatId, count, before)
+      : [source, ...this.store.getMessages(chatId, count - 1, source.id)]
+    return messages.map(message => ({
+      ...this._messageView(message, { groupAllowed: GROUP_JID.test(chatId) }),
+      replyAllowed: message.id === source.id && message.fromMe === false
+    }))
+  }
+
+  async canDeliver(event) {
+    const source = this.store.data.messages.find(item => item.chatId === event.chatId && item.id === event.id)
+    if (!source || this.store.data.idempotency[`dot-auto:${event.id}`]?.status === 'sent'
+      || source.senderId !== event.senderId || source.timestamp !== Date.parse(event.timestamp)
+      || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled || source.fromMe !== false) return false
+    if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) === 'owner') {
+      return source.timestamp > (this.accessPolicy.privateRepliesAfter ?? 0)
+    }
+    return this._currentParticipants(source)
   }
 
   async getMedia({ chatId, messageId } = {}) {
@@ -1431,6 +1542,7 @@ export class WhatsAppBridge extends EventEmitter {
 
   _messageView(message, { groupAllowed } = {}) {
     const {
+      _activation,
       _mediaDownload,
       _mentionedJids,
       _nonJidMentions,
@@ -1464,13 +1576,15 @@ export class WhatsAppBridge extends EventEmitter {
       mentionsAll,
       repliesToBot: isGroup && this._replyReferenceIsBotMessage(message.chatId, _replyTo),
       quotedMessageId: _replyTo?.id ?? null,
-      replyAllowed: incoming && (isGroup ? allowedGroup && replyAddressed : senderRole === 'owner')
+      replyAllowed: this.ownerOnly && senderRole !== 'owner'
+        ? this._conversationAllows(message) && (!isGroup || allowedGroup)
+        : incoming && (isGroup ? allowedGroup && replyAddressed : senderRole === 'owner')
     }
   }
 
   _groupMessageAddressesBot(chatId, message) {
     if (message._nonJidMentions === 1 || message._nonJidMentions === 'invalid') return false
-    if (this.ownerIdentities.mentionOnlyGroupIds.has(chatId)) {
+    if (this.ownerOnly || this.ownerIdentities.mentionOnlyGroupIds.has(chatId)) {
       return this._mentionedJidsIncludeBot(message._mentionedJids)
     }
     return this._mentionedJidsIncludeBot(message._mentionedJids)
@@ -1479,6 +1593,8 @@ export class WhatsAppBridge extends EventEmitter {
 
   _validateSendPolicy(chatId, idempotencyKey) {
     if (this.ownerOnly && (!this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.has(chatId))) {
+      if (this.ownerIdentities.valid && this.ownerIdentities.ownerIds.size
+        && this.accessPolicy.conversations.has(chatId) && idempotencyKey.startsWith('dot-auto:')) return
       throw new Error('Only the verified owner can receive messages')
     }
     if (this.ownerIdentities.mentionOnlyGroupIds.has(chatId) && !idempotencyKey.startsWith('dot-auto:')) {
@@ -1592,6 +1708,10 @@ export class WhatsAppBridge extends EventEmitter {
     ))
     if (!source) throw new Error('dot-auto idempotencyKey does not reference an incoming message in this chat')
     this._validateAutomaticReplyPolicy(source, chatId)
+    if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId)) {
+      if (requireFreshGroup && !await this._currentParticipants(source)) throw new Error('Conversation access denied')
+      return source
+    }
     if (!GROUP_JID.test(chatId)) {
       if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) !== 'owner') {
         throw new Error('dot-auto source is not an owner direct message')
@@ -1614,6 +1734,9 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   _validateAutomaticReplyPolicy(source, chatId) {
+    if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId) && !this._conversationAllows(source)) {
+      throw new Error('Conversation access denied')
+    }
     if (!this.accessPolicy.valid) throw new Error('dot-auto access policy is invalid')
     if (!this.accessPolicy.autoReplyEnabled) throw new Error('Automatic replies are paused')
     const cutoff = GROUP_JID.test(chatId)
@@ -1820,7 +1943,7 @@ export class WhatsAppBridge extends EventEmitter {
         this._refreshBotIdentitySeeds()
         this.botIdentityIds = await this._identityAliases(this.botIdentityIds)
       }
-      const groupAllowed = isGroup ? await this._getGroupAccess(chatId) : false
+      let groupAllowed = isGroup && !this.ownerOnly && await this._getGroupAccess(chatId)
 
       const normalized = {
         id: raw.key.id,
@@ -1839,9 +1962,24 @@ export class WhatsAppBridge extends EventEmitter {
         _nonJidMentions: nonJidMentions,
         _replyTo: replyTo
       }
+      if (this.ownerOnly) {
+        const rule = this.accessPolicy.conversations.get(chatId)
+        if (rule && this.accessPolicy.autoReplyEnabled) normalized._activation = rule.after
+        if (!this._conversationAllows(normalized)) delete normalized._activation
+        else if (isGroup) {
+          try {
+            groupAllowed = await this._currentParticipants(normalized)
+          } catch (error) {
+            this._logError('Group membership unavailable', error)
+          }
+          if (!groupAllowed) delete normalized._activation
+        }
+      }
       normalized.senderRole = senderRoleForMessage(normalized, this.ownerIdentities.ownerIds)
       const isNew = await this._queueStoreWrite(() => (
-        this.store.storeIncoming(normalized, isGroup ? null : normalized.pushName, mediaDownload)
+        this.ownerOnly && this.store.data.messages.some(item => item.chatId === chatId && item.id === normalized.id)
+          ? false
+          : this.store.storeIncoming(normalized, isGroup ? null : normalized.pushName, mediaDownload)
       ))
       if (!isNew) continue
       if (!this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled) continue
@@ -1850,7 +1988,7 @@ export class WhatsAppBridge extends EventEmitter {
         : this.accessPolicy.privateRepliesAfter
       if (replyCutoff !== null && normalized.timestamp <= replyCutoff) continue
       const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
-      if (this.ownerOnly && (eventMessage.senderRole !== 'owner' || !eventMessage.replyAllowed)) continue
+      if (this.ownerOnly && !eventMessage.replyAllowed) continue
       const key = { ...raw.key }
       this.emit('message', {
         ...eventMessage,

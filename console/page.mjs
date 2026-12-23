@@ -164,7 +164,7 @@ export function renderConsolePage({ csrf, preview = false } = {}) {
     <header class="topbar">
       <div class="brand"><div><p class="eyebrow">WhatsApp・Instagram・Facebook</p><h1>通訊控制台</h1><p>管理橋接帳戶與統一權限</p></div></div>
       <div class="topbar-actions">
-        <button class="button button-secondary" id="refresh-button" type="button">重新整理</button>
+        <button class="button button-secondary" id="refresh-button" type="button">Actualiser · 重新整理</button>
         <button class="button button-primary" id="add-user-button" type="button">＋ 新增用戶</button>
       </div>
     </header>
@@ -172,6 +172,15 @@ export function renderConsolePage({ csrf, preview = false } = {}) {
     <main id="main-content">
       ${previewBanner(preview)}
       <div class="notice" id="console-notice" role="status" aria-live="polite" hidden></div>
+      <details class="card groups-card" id="conversations" lang="fr" hidden>
+        <summary><span><span class="eyebrow">WhatsApp · Dot</span><strong>Groupes et conversations privées</strong></span><span class="summary-hint">Gérer les accès</span></summary>
+        <div class="groups-content">
+          <p class="supporting-text" id="conversation-status"></p>
+          <p class="supporting-text">Seule une mention directe de Dot déclenche une réponse en groupe. Les messages des autres participants servent de contexte. Le privé du propriétaire reste indépendant.</p>
+          <p class="supporting-text">Un membre manque ? Demande-lui d’écrire dans le groupe puis actualise la page. Vérifie son identifiant WhatsApp avant de le sélectionner.</p>
+          <div id="conversation-list"></div>
+        </div>
+      </details>
       <section aria-label="通訊平台連線概況">
         <div class="channel-grid">
           <article class="card channel-card" aria-labelledby="whatsapp-title">
@@ -297,8 +306,8 @@ export function renderConsoleLogin({ csrf = '', preview = false } = {}) {
       <p>使用管理員密碼登入，管理橋接帳戶及權限。</p>
       <form method="post" action="/admin/login">
         <input type="hidden" name="csrf" value="${safeCsrf}">
-        <label><span>管理員密碼</span><input name="admin_token" type="password" required autocomplete="current-password"></label>
-        <button class="button button-primary button-block" type="submit">登入</button>
+        <label><span>Mot de passe administrateur · 管理員密碼</span><input name="admin_token" type="password" required autocomplete="current-password"></label>
+        <button class="button button-primary button-block" type="submit">Connexion · 登入</button>
       </form>
     </section>
   </main>

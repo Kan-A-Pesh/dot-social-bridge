@@ -36,6 +36,7 @@ export class EventSubscriptions {
     retryBaseMs = 1_000,
     adapter = null,
     canDeliver = null,
+    exactChatOnly = false,
   } = {}) {
     if (typeof dataDir !== "string" || dataDir.length === 0) {
       throw new TypeError("dataDir is required");
@@ -53,6 +54,7 @@ export class EventSubscriptions {
     this.uuid = uuid;
     this.retryBaseMs = retryBaseMs;
     this.canDeliver = canDeliver;
+    this.exactChatOnly = exactChatOnly;
     this.subscriptions = new Map();
     this.queue = [];
     this.seen = new Map();
@@ -82,7 +84,7 @@ export class EventSubscriptions {
       events: [
         this.adapter.definition ?? {
           name: this.adapter.name,
-          description: "A new incoming WhatsApp text or media message in a selected chat, or a trusted owner group message approved for reply by the bridge.",
+          description: this.exactChatOnly ? "One authorized request in one exact chat. Groups require a direct mention." : "A new incoming WhatsApp text or media message in a selected chat, or a trusted owner group message approved for reply by the bridge.",
           delivery: ["webhook"],
           inputSchema: {
             type: "object",
@@ -91,19 +93,19 @@ export class EventSubscriptions {
                 type: "array",
                 description: "Exact WhatsApp chat IDs to monitor.",
                 minItems: 1,
-                maxItems: 20,
+                maxItems: this.exactChatOnly ? 1 : 20,
                 uniqueItems: true,
                 items: {
                   type: "string",
                   pattern: "^(?:[1-9][0-9]{4,19}@(?:s\\.whatsapp\\.net|lid)|[1-9][0-9]{4,19}(?:-[1-9][0-9]{4,19})?@g\\.us)$",
                 },
               },
-              ownerGroups: {
+              ...(!this.exactChatOnly && { ownerGroups: {
                 type: "boolean",
                 description: "Monitor trusted owner groups only when the bridge marks the message replyAllowed=true.",
-              },
+              } }),
             },
-            anyOf: [
+            anyOf: this.exactChatOnly ? [{ required: ["chatIds"] }] : [
               { required: ["chatIds"] },
               { required: ["ownerGroups"], properties: { ownerGroups: { const: true } } },
             ],
@@ -153,6 +155,9 @@ export class EventSubscriptions {
   async subscribe(params, principal) {
     const owner = validatePrincipal(principal);
     const request = validateSubscriptionParams(params, this.adapter);
+    if (this.exactChatOnly && (request.arguments.ownerGroups || request.arguments.chatIds?.length !== 1)) {
+      throw invalidParams("Subscribe to one exact WhatsApp chat per rule");
+    }
     const id = subscriptionId(owner, request);
     const ttlMs = grantedTtl(params.ttlMs);
     return this.#commit(async (state, markChanged) => {
@@ -202,6 +207,11 @@ export class EventSubscriptions {
     return {};
   }
 
+  #matchesExactChat(subscription, message) {
+    const { chatIds, ownerGroups } = subscription.arguments;
+    return !ownerGroups && chatIds?.length === 1 && chatIds[0] === message.chatId;
+  }
+
   async publish(normalizedMessage) {
     const message = this.adapter.normalizeMessage(normalizedMessage);
     if (!message) return { queued: 0, dropped: 0, filtered: true };
@@ -230,6 +240,7 @@ export class EventSubscriptions {
       let dropped = 0;
       for (const subscription of state.subscriptions.values()) {
         if (!subscription.active || subscription.expiresAt <= now) continue;
+        if (this.exactChatOnly && !this.#matchesExactChat(subscription, message)) continue;
         if (!this.adapter.matchesMessage(subscription, message)) continue;
         if (state.queue.length >= MAX_QUEUE) {
           dropped += 1;
@@ -412,7 +423,8 @@ export class EventSubscriptions {
     if (this.canDeliver) {
       let allowed;
       try {
-        allowed = await this.canDeliver(item.event.data) === true;
+        allowed = (!this.exactChatOnly || this.#matchesExactChat(subscription, item.event.data))
+          && await this.canDeliver(item.event.data) === true;
       } catch {
         this.#retryDelivery(item, index, "permission_check_failed");
         await this.#persistDrainState();
