@@ -3026,3 +3026,227 @@ test('WhatsApp feedback follows actual subscription queue acceptance', async t =
   assert.deepEqual(reads.map(key => key.id), ['matched'])
   assert.deepEqual(states, [['composing', owner]])
 })
+
+async function conversationFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dot-conversations-'))
+  const owner = '123456789@lid'
+  const bot = '85255551234@s.whatsapp.net'
+  const group = '4321000@g.us'
+  const a = '111111@lid', b = '222222@lid', observer = '333333@lid'
+  const members = new Set([a, b, observer, bot])
+  await writeFile(join(dir, 'owner-identities.json'), JSON.stringify({ version: 1, ownerIds: [owner] }), { mode: 0o600 })
+  const { bridge, sockets, sentMessages } = createHarness(dir, {
+    options: { ownerOnly: true },
+    groupMetadata: id => ({ id, participants: [...members].map(id => ({ id })) })
+  })
+  await bridge.start()
+  t.after(async () => {
+    await bridge.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  sockets[0].ev.emit('connection.update', { connection: 'open' })
+  const events = []
+  bridge.on('message', message => events.push(message))
+  const mention = { mentionedJid: [bot] }
+  const receive = (id, participant, contextInfo = {}, remoteJid = group, messageTimestamp = Date.now() + 1000) =>
+    bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid, participant, id, fromMe: false }, pushName: 'Même nom',
+      messageTimestamp, message: { extendedTextMessage: { text: id, contextInfo } }
+    }] })
+  const configure = (chatId, mode, members) => bridge.updateConsoleSettings({
+    revision: bridge.getConsoleState().revision, action: 'save-conversation', chatId, mode, members
+  })
+  const send = (chatId, id) => bridge.sendText({ chatId, text: 'réponse', idempotencyKey: 'dot-auto:' + id })
+  for (const actor of [a, b, observer]) await receive('initial-' + actor, actor, mention)
+  assert.deepEqual(events, [])
+  return { bridge, events, group, owner, bot, a, b, observer, members, receive, configure, send, sentMessages, mention }
+}
+
+test('selected group members can mention Dot without owner, observers supply context only', async t => {
+  const { bridge, events, group, owner, bot, a, b, observer, receive, configure, send, sentMessages, mention } = await conversationFixture(t)
+  await assert.rejects(configure(group, 'selected', []))
+  await assert.rejects(configure(group, 'selected', [a, a]))
+  await assert.rejects(configure(group, 'selected', [owner]))
+  await assert.rejects(configure(group, 'private'))
+  await configure(group, 'selected', [a, b])
+  await assert.rejects(send(group, 'initial-' + a))
+  await receive('private', owner, {}, owner)
+  await receive('other-group', a, mention, '555555@g.us')
+  await receive('not-a-mention @Dot', a)
+  await receive('all', a, { ...mention, nonJidMentions: 1 })
+  await receive('observer', observer, mention)
+  await receive('old', a, mention, group, Date.now() - 60000)
+  await receive('question', a, mention)
+  assert.deepEqual(events.map(m => m.id), ['private', 'question'])
+  assert.equal(events[1].permission.privateDataAllowed, false)
+  assert.equal(events[1].senderRole, 'untrusted')
+  await assert.rejects(bridge.getMessages({ chatId: group }))
+  await assert.rejects(bridge.getMessages({ chatId: owner, sourceMessageId: 'question' }))
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'observer' }))
+  const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'question' })
+  assert.ok(context.every(m => m.chatId === group && !('_activation' in m)))
+  assert.deepEqual(context.filter(m => m.replyAllowed).map(m => m.id), ['question'])
+  assert.ok(context.some(m => m.id === 'observer'))
+  assert.deepEqual(bridge.listChats().map(c => c.id), [owner])
+  await assert.rejects(send(group, 'observer'))
+  await assert.rejects(send(group, 'all'))
+  await assert.rejects(bridge.sendText({ chatId: group, text: 'x', idempotencyKey: 'manual' }))
+  await send(group, 'question')
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'question' }))
+  await receive('quote', b, { stanzaId: sentMessages[0].options.messageId, participant: bot })
+  await receive('next', b, mention)
+  assert.deepEqual(events.map(m => m.id), ['private', 'question', 'next'])
+  const args = { chatId: group, sourceMessageId: 'next', limit: 2 }
+  assert.deepEqual((await bridge.getMessages(args)).map(m => m.id), ['next', 'quote'])
+  assert.ok((await bridge.getMessages({ ...args, limit: 20, before: 'quote' })).some(m => m.direction === 'outgoing'))
+  await send(group, 'next')
+  assert.deepEqual(sentMessages.map(m => m.chatId), [group, group])
+})
+
+test('membership and admin revocation block queued events, context and sends', async t => {
+  const { bridge, events, group, bot, a, observer, members, receive, configure, send, mention } = await conversationFixture(t)
+  await configure(group, 'all')
+  await receive('allowed', observer, mention)
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  assert.equal(await bridge.canDeliver(event), true)
+  members.delete(observer)
+  assert.equal(await bridge.canDeliver(event), false)
+  await assert.rejects(send(group, 'allowed'))
+  members.add(observer)
+  members.delete(bot)
+  await receive('missing', a, mention)
+  assert.equal(events.length, 1)
+  members.add(bot)
+  await assert.rejects(send(group, 'missing'))
+  await configure(group, 'off')
+  assert.equal(await bridge.canDeliver(event), false)
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'allowed' }))
+  await assert.rejects(send(group, 'allowed'))
+  await configure(group, 'selected', [a])
+  await assert.rejects(send(group, 'allowed'))
+})
+
+test('private permission stays independent of group membership and survives restart', async t => {
+  const { bridge, events, group, a, b, receive, configure, send, mention } = await conversationFixture(t)
+  await configure(group, 'selected', [a])
+  await receive('ignored', a, {}, a)
+  await receive('also-ignored', b, {}, b)
+  await configure(b, 'private')
+  await bridge.stop()
+  await bridge.start()
+  bridge._onConnectionUpdate({ connection: 'open' }, bridge.generation)
+  await receive('silent', b, mention)
+  await receive('dm', b, {}, b)
+  assert.deepEqual(events.map(m => m.id), ['dm'])
+  assert.equal(events[0].permission.privateDataAllowed, false)
+  await assert.rejects(send(b, 'also-ignored'))
+  await assert.rejects(send(group, 'dm'))
+  await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'dm' }))
+  const context = await bridge.getMessages({ chatId: b, sourceMessageId: 'dm' })
+  assert.ok(context.every(m => m.chatId === b))
+  await send(b, 'dm')
+  await configure(b, 'off')
+  await receive('ignored-after', b, {}, b)
+  assert.equal(events.length, 1)
+})
+
+test('temporary group lookup failures retry through the queue and deliver only once after verification', async t => {
+  const { EventSubscriptions } = await import('./events.mjs')
+  const { connectWhatsAppEvents } = await import('./server.mjs')
+  const { bridge, group, a, configure, receive, mention } = await conversationFixture(t)
+  await configure(group, 'all')
+  const dir = await mkdtemp(join(tmpdir(), 'dot-mention-retry-'))
+  const deliveries = []
+  const queue = new EventSubscriptions({
+    dataDir: dir, exactChatOnly: true, retryBaseMs: 10,
+    canDeliver: event => bridge.canDeliver(event),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async request => {
+      const body = JSON.parse(request.body)
+      if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }
+      assert.equal(body.data.replyAllowed, true)
+      assert.equal(body.data.groupAllowed, true)
+      assert.equal(body.data.mentionsBot, true)
+      deliveries.push(body.data.id)
+      return { status: 204, body: '' }
+    }
+  })
+  t.after(async () => {
+    await queue.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  await queue.start()
+  await queue.subscribe({
+    name: 'whatsapp.message_received', arguments: { chatIds: [group] },
+    delivery: { mode: 'webhook', url: 'https://hooks.example.test/events', secret: 'whsec_' + Buffer.alloc(32, 251).toString('base64') }
+  }, 'owner')
+  connectWhatsAppEvents(bridge, queue, silentLogger)
+  const lookup = bridge.socket.groupMetadata.bind(bridge.socket)
+  let attempts = 0
+  bridge.socket.groupMetadata = async id => {
+    attempts++
+    if (attempts === 1) throw new Error('Temporary failure')
+    const metadata = await lookup(id)
+    if (attempts === 2) bridge.status = 'reconnecting'
+    return metadata
+  }
+  await receive('retry', a, mention)
+  await waitFor(() => bridge.status === 'reconnecting')
+  assert.deepEqual(deliveries, [])
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  await waitFor(() => deliveries.length === 1 && queue.queue.length === 0)
+  await receive('retry', a, mention)
+  assert.deepEqual(deliveries, ['retry'])
+  assert.equal(queue.queue.length, 0)
+
+  const alias = '999999@lid'
+  let checks = 0
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async () => {
+    if (++checks <= 7) throw new Error('Mapping temporarily unavailable')
+    return alias
+  } } }
+  await receive('lid-retry', a, { mentionedJid: [alias] })
+  await waitFor(() => checks >= 6)
+  assert.deepEqual(deliveries, ['retry'])
+  assert.equal(queue.queue[0].attempts, 0)
+  await waitFor(() => deliveries.length === 2 && queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry'])
+
+  bridge.botIdentityIds.delete(alias)
+  checks = 0
+  await receive('another-person', a, { mentionedJid: ['888888@lid'] })
+  await waitFor(() => checks >= 2)
+  checks = 8
+  await waitFor(() => queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry'])
+
+  const repository = bridge.socket.signalRepository
+  bridge.socket.groupMetadata = async id => {
+    await bridge._connect()
+    bridge.socket.signalRepository = repository
+    bridge.socket.ev.emit('connection.update', { connection: 'open' })
+    return lookup(id)
+  }
+  await receive('replacement', a, { mentionedJid: [alias] })
+  await waitFor(() => deliveries.length === 3 && queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry', 'replacement'])
+})
+
+test('queued mentions resolve bot aliases again after a restart', async t => {
+  const { bridge, group, a, configure, receive, events, bot, send } = await conversationFixture(t)
+  const alias = '999999@lid'
+  const repository = { lidMapping: { getLIDForPN: async id => id === bot ? alias : null } }
+  bridge.socket.signalRepository = repository
+  await configure(group, 'all')
+  await receive('alias', a, { mentionedJid: [alias] })
+  assert.equal(events.length, 1)
+  await bridge.stop()
+  await bridge.start()
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async () => { throw new Error('Alias unavailable') } } }
+  await assert.rejects(bridge.canDeliver(event), /Alias unavailable/)
+  bridge.socket.signalRepository = repository
+  assert.equal(await bridge.canDeliver(event), true)
+  await send(group, 'alias')
+})

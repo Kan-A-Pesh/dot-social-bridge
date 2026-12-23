@@ -23,6 +23,7 @@ function defaultPolicy(valid = true) {
     userLevels: new Map(),
     userProfiles: new Map(),
     roomLevels: new Map(),
+    conversations: new Map(),
     autoReplyEnabled: true,
     groupRepliesAfter: null,
     privateRepliesAfter: null
@@ -82,6 +83,25 @@ function parseProfiles(value, userLevels) {
   return result
 }
 
+// A missing entry disables replies. A selected group must have a nonempty allowlist.
+export function validConversation(id, rule) {
+  if (!isRecord(rule) || !Number.isSafeInteger(rule.after) || rule.after < 1) return false
+  if (Object.keys(rule).some(key => !['mode', 'after', 'members'].includes(key))) return false
+  if (USER_JID.test(id) || LID_JID.test(id)) return rule.mode === 'private' && rule.members === undefined
+  if (!GROUP_JID.test(id)) return false
+  if (rule.mode === 'all') return rule.members === undefined
+  return rule.mode === 'selected' && Array.isArray(rule.members) && rule.members.length > 0
+    && rule.members.every(member => typeof member === 'string' && (USER_JID.test(member) || LID_JID.test(member)))
+    && new Set(rule.members).size === rule.members.length
+}
+
+function parseConversations(value = {}) {
+  if (!isRecord(value)) throw new Error('invalid conversations')
+  const entries = Object.entries(value)
+  if (!entries.every(([id, rule]) => validConversation(id, rule))) throw new Error('invalid conversation')
+  return new Map(entries)
+}
+
 export async function loadAccessPolicy(file, ownerIds = new Set()) {
   let handle
   try {
@@ -93,6 +113,7 @@ export async function loadAccessPolicy(file, ownerIds = new Set()) {
     const parsed = JSON.parse(await handle.readFile('utf8'))
     if (!isRecord(parsed)) return defaultPolicy(false)
     const allowedKeys = new Set([
+      'conversations',
       'autoReplyEnabled',
       'groupRepliesAfter',
       'privateRepliesAfter',
@@ -114,6 +135,7 @@ export async function loadAccessPolicy(file, ownerIds = new Set()) {
     if ([...userLevels.keys()].some((jid) => ownerIds.has(jid))) return defaultPolicy(false)
     return {
       valid: true,
+      conversations: parseConversations(parsed.conversations),
       userLevels,
       userProfiles: parseProfiles(parsed.userProfiles, userLevels),
       roomLevels: parseLevels(parsed.roomLevels, 'room'),
@@ -143,6 +165,7 @@ function policyDocument(policy) {
     })),
     roomLevels: sortedObject(policy.roomLevels)
   }
+  if (policy.conversations?.size) document.conversations = sortedObject(policy.conversations)
   if (policy.groupRepliesAfter !== null) document.groupRepliesAfter = policy.groupRepliesAfter
   if (policy.privateRepliesAfter !== null) document.privateRepliesAfter = policy.privateRepliesAfter
   return document

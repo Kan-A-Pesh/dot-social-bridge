@@ -751,3 +751,18 @@ test("rate limits use only the last forwarded address from a trusted peer", asyn
     assert.equal((await register("192.0.2.51")) === 429, !trusted);
   }
 });
+
+test("container forwards the exact source and pagination cursor for context reads", async t => {
+  const { base, bridge } = await fixture(t);
+  bridge.ownerOnly = true;
+  const grant = await register(base, "whatsapp.read");
+  const { access_token } = await (await exchange(base, grant)).json();
+  const listed = await rpc(base, access_token, "tools/list");
+  const tools = (await listed.json()).result.tools;
+  assert.ok(tools.find(tool => tool.name === "whatsapp_get_messages").inputSchema.properties.sourceMessageId);
+  assert.ok(!tools.some(tool => tool.name === "whatsapp_get_pending_replies"));
+  const args = { chatId: "123456@g.us", sourceMessageId: "question", before: "previous", limit: 20 };
+  bridge.getMessages = values => [values];
+  const response = await rpc(base, access_token, "tools/call", { name: "whatsapp_get_messages", arguments: args });
+  assert.deepEqual((await response.json()).result.structuredContent.result, [args]);
+});

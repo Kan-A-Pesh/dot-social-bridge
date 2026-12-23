@@ -745,3 +745,101 @@ test("IP classifier blocks special ranges and permits ordinary public addresses"
     assert.equal(__test.isPublicIp(address), true, address);
   }
 });
+
+test("container subscriptions isolate a single chat and recheck revoked events before delivery", async t => {
+  const delivered = [];
+  const checked = [];
+  const context = await fixture({
+    exactChatOnly: true,
+    canDeliver: data => {
+      checked.push(data.id);
+      return data.id !== "revoked";
+    },
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
+  });
+  t.after(() => context.cleanup());
+  const { manager } = context;
+  await manager.start();
+  const schema = manager.list().events[0].inputSchema;
+  assert.equal(schema.properties.chatIds.maxItems, 1);
+  assert.equal(schema.properties.ownerGroups, undefined);
+  await assert.rejects(manager.subscribe(ownerGroupSubscription(), "owner"));
+  await assert.rejects(manager.subscribe(subscription([CHAT_A, CHAT_B]), "owner"));
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  assert.equal((await manager.publish(message())).queued, 0);
+  for (const id of ["revoked", "allowed"]) {
+    assert.equal((await manager.publish(message({ id, chatId: CHAT_B, replyAllowed: true, mentionsBot: true }))).queued, 1);
+  }
+  await waitUntil(() => delivered.length === 1);
+  assert.deepEqual(checked, ["revoked", "allowed"]);
+  assert.deepEqual(delivered, ["allowed"]);
+});
+
+test("container membership retry deadline survives restart and expires without sending", async t => {
+  let now = Date.now();
+  let deliveries = 0;
+  const options = {
+    exactChatOnly: true, now: () => now,
+    canDeliver: async () => { throw new Error("offline"); },
+    transport: request => {
+      if (JSON.parse(request.body).type !== "verification") deliveries++;
+      return echoVerification(request);
+    },
+  };
+  const ctx = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await ctx.cleanup();
+  });
+  await ctx.manager.start();
+  await ctx.manager.subscribe(subscription([CHAT_B]), "owner");
+  await ctx.manager.publish(message({ chatId: CHAT_B }));
+  await waitUntil(() => ctx.manager.queue[0]?.checkUntil !== undefined);
+  await ctx.manager.stop();
+  now += 301000;
+  restored = new EventSubscriptions({ ...options, dataDir: ctx.dataDir, canDeliver: () => true });
+  await restored.start();
+  await waitUntil(() => restored.health.failedDeliveries === 1);
+  assert.equal(restored.queue.length, 0);
+  assert.equal(deliveries, 0);
+});
+
+test("verified group delivery retries a 503 past the old membership deadline", async t => {
+  let now = Date.now();
+  let checks = 0;
+  let sends = 0;
+  const ctx = await fixture({
+    exactChatOnly: true, retryBaseMs: 5, now: () => now,
+    canDeliver: async () => {
+      if (++checks === 1) throw new Error("offline");
+      return true;
+    },
+    transport: request => {
+      if (JSON.parse(request.body).type === "verification") return echoVerification(request);
+      if (++sends === 1) {
+        now += 11000;
+        return { status: 503, body: "" };
+      }
+      return { status: 204, body: "" };
+    },
+  });
+  t.after(() => ctx.cleanup());
+  const { manager } = ctx;
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message({ chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  now += 290000;
+  await waitUntil(() => manager.queue[0]?.attempts === 1);
+  now += 10;
+  await waitUntil(() => manager.queue.length === 0);
+  assert.equal(sends, 2);
+  assert.equal(checks, 3);
+  assert.equal(manager.health.failedDeliveries, 0);
+  assert.equal(manager.health.lastDeliveryError, null);
+});
