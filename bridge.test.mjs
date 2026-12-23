@@ -3164,6 +3164,9 @@ test('temporary group lookup failures retry through the queue and deliver only o
     transport: async request => {
       const body = JSON.parse(request.body)
       if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }
+      assert.equal(body.data.replyAllowed, true)
+      assert.equal(body.data.groupAllowed, true)
+      assert.equal(body.data.mentionsBot, true)
       deliveries.push(body.data.id)
       return { status: 204, body: '' }
     }
@@ -3195,6 +3198,38 @@ test('temporary group lookup failures retry through the queue and deliver only o
   await receive('retry', a, mention)
   assert.deepEqual(deliveries, ['retry'])
   assert.equal(queue.queue.length, 0)
+
+  const alias = '999999@lid'
+  let checks = 0
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async () => {
+    if (++checks <= 7) throw new Error('Mapping temporarily unavailable')
+    return alias
+  } } }
+  await receive('lid-retry', a, { mentionedJid: [alias] })
+  await waitFor(() => checks >= 6)
+  assert.deepEqual(deliveries, ['retry'])
+  assert.equal(queue.queue[0].attempts, 0)
+  await waitFor(() => deliveries.length === 2 && queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry'])
+
+  bridge.botIdentityIds.delete(alias)
+  checks = 0
+  await receive('another-person', a, { mentionedJid: ['888888@lid'] })
+  await waitFor(() => checks >= 2)
+  checks = 8
+  await waitFor(() => queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry'])
+
+  const repository = bridge.socket.signalRepository
+  bridge.socket.groupMetadata = async id => {
+    await bridge._connect()
+    bridge.socket.signalRepository = repository
+    bridge.socket.ev.emit('connection.update', { connection: 'open' })
+    return lookup(id)
+  }
+  await receive('replacement', a, { mentionedJid: [alias] })
+  await waitFor(() => deliveries.length === 3 && queue.queue.length === 0)
+  assert.deepEqual(deliveries, ['retry', 'lid-retry', 'replacement'])
 })
 
 test('queued mentions resolve bot aliases again after a restart', async t => {

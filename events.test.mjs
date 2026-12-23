@@ -778,3 +778,33 @@ test("container subscriptions isolate a single chat and recheck revoked events b
   assert.deepEqual(checked, ["revoked", "allowed"]);
   assert.deepEqual(delivered, ["allowed"]);
 });
+
+test("container membership retry deadline survives restart and expires without sending", async t => {
+  let now = Date.now();
+  let deliveries = 0;
+  const options = {
+    exactChatOnly: true, now: () => now,
+    canDeliver: async () => { throw new Error("offline"); },
+    transport: request => {
+      if (JSON.parse(request.body).type !== "verification") deliveries++;
+      return echoVerification(request);
+    },
+  };
+  const ctx = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await ctx.cleanup();
+  });
+  await ctx.manager.start();
+  await ctx.manager.subscribe(subscription([CHAT_B]), "owner");
+  await ctx.manager.publish(message({ chatId: CHAT_B }));
+  await waitUntil(() => ctx.manager.queue[0]?.checkUntil !== undefined);
+  await ctx.manager.stop();
+  now += 301000;
+  restored = new EventSubscriptions({ ...options, dataDir: ctx.dataDir, canDeliver: () => true });
+  await restored.start();
+  await waitUntil(() => restored.health.failedDeliveries === 1);
+  assert.equal(restored.queue.length, 0);
+  assert.equal(deliveries, 0);
+});

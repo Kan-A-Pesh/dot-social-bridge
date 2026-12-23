@@ -1005,9 +1005,11 @@ export function runtimeOptions(env) {
 }
 
 export function connectWhatsAppEvents(bridge, whatsappEvents, logger) {
-  bridge.on("message", (message, onPublished) => {
+  const publish = (message, onPublished) => {
     void whatsappEvents.publish(message).then(onPublished).catch((error) => logger.error({ errorName: error?.name }, "event publish failed"));
-  });
+  };
+  bridge.on("message", publish);
+  if (whatsappEvents.exactChatOnly && whatsappEvents.canDeliver) bridge.on("pendingMention", publish);
 }
 
 async function main() {

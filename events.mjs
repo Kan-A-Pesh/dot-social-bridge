@@ -12,6 +12,7 @@ const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_QUEUE = 500;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_ATTEMPTS = 5;
+const MEMBERSHIP_RETRY_MS = 5 * 60 * 1000;
 const STATE_VERSION = 1;
 const VERIFICATION_CACHE_MS = 5 * 60 * 1000;
 
@@ -420,13 +421,29 @@ export class EventSubscriptions {
       return true;
     }
 
+    if (item.checkUntil !== undefined && now >= item.checkUntil) {
+      this.queue.splice(index, 1);
+      this.health.failedDeliveries += 1;
+      this.health.lastDeliveryError = "permission_check_timeout";
+      await this.#persistDrainState();
+      return true;
+    }
     if (this.canDeliver) {
       let allowed;
       try {
         allowed = (!this.exactChatOnly || this.#matchesExactChat(subscription, item.event.data))
           && await this.canDeliver(item.event.data) === true;
       } catch {
-        this.#retryDelivery(item, index, "permission_check_failed");
+        // A disconnected WhatsApp socket has not attempted webhook delivery.
+        // Persist the deadline across restarts without consuming the webhook budget.
+        if (this.exactChatOnly && isWhatsAppGroupId(item.event.data.chatId)) {
+          const now = this.now();
+          item.checkUntil ??= now + MEMBERSHIP_RETRY_MS;
+          this.health.lastDeliveryError = "permission_check_failed";
+          item.nextAttemptAt = Math.min(item.checkUntil, now + Math.max(10, 5 * this.retryBaseMs));
+        } else {
+          this.#retryDelivery(item, index, "permission_check_failed");
+        }
         await this.#persistDrainState();
         return true;
       }
@@ -985,6 +1002,7 @@ function normalizeStoredDelivery(value, adapter) {
         data,
         cursor: null,
       },
+      ...(Number.isFinite(value.checkUntil) ? { checkUntil: value.checkUntil } : {}),
       attempts: value.attempts,
       nextAttemptAt: value.nextAttemptAt,
     };

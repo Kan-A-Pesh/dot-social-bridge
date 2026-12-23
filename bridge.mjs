@@ -1035,7 +1035,7 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   // The container never grants owner privileges through a conversation rule.
-  _conversationAllows(message) {
+  _conversationAllows(message, { pendingMention = false } = {}) {
     const { chatId, senderId, timestamp } = message
     const rule = this.accessPolicy.conversations.get(chatId)
     if (!this.ownerOnly || !this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.size
@@ -1047,7 +1047,9 @@ export class WhatsAppBridge extends EventEmitter {
     const actor = normalizeIdentityJid(senderId)
     return !!actor && timestamp > (this.accessPolicy.groupRepliesAfter ?? 0)
       && (rule.mode === 'all' || rule.members.includes(actor))
-      && this._groupMessageAddressesBot(chatId, message)
+      && (pendingMention
+        ? message._mentionedJids?.length > 0 && !message._nonJidMentions
+        : this._groupMessageAddressesBot(chatId, message))
   }
 
   async _resolveBotMention(message) {
@@ -1060,11 +1062,13 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   async _currentParticipants(message) {
-    await this._resolveBotMention(message)
-    if (!this._conversationAllows(message)) return false
+    if (!this._conversationAllows(message, { pendingMention: true })) return false
     if (!GROUP_JID.test(message.chatId)) return true
     const socket = this.socket
     if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
+    await this._resolveBotMention(message)
+    if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
+    if (!this._conversationAllows(message)) return false
     const metadata = await socket.groupMetadata(message.chatId)
     if (socket !== this.socket || this.status !== 'connected') {
       throw new Error('WhatsApp connection changed during membership lookup')
@@ -1072,8 +1076,13 @@ export class WhatsAppBridge extends EventEmitter {
     if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
     const ids = new Set(metadata.participants.flatMap(p => [p?.id, p?.lid, p?.phoneNumber])
       .map(normalizeIdentityJid).filter(Boolean))
-    return this._conversationAllows(message)
-      && ids.has(normalizeIdentityJid(message.senderId)) && [...this.botIdentityIds].some(id => ids.has(id))
+    if (!ids.has(normalizeIdentityJid(message.senderId))) return false
+    if (![...this.botIdentityIds].some(id => ids.has(id))) {
+      const aliases = await this._identityAliases(this.botIdentityIds, { propagateFailure: true })
+      if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
+      this.botIdentityIds = aliases
+    }
+    return this._conversationAllows(message) && [...this.botIdentityIds].some(id => ids.has(id))
   }
 
   async _conversationContext(chatId, sourceMessageId, limit, before) {
@@ -1101,7 +1110,12 @@ export class WhatsAppBridge extends EventEmitter {
     if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) === 'owner') {
       return source.timestamp > (this.accessPolicy.privateRepliesAfter ?? 0)
     }
-    return this._currentParticipants(source)
+    if (!await this._currentParticipants(source) || !this._conversationAllows(source)) return false
+    // A provisional mention becomes a verified request only at the delivery boundary.
+    if (GROUP_JID.test(source.chatId)) {
+      Object.assign(event, { groupAllowed: true, mentionsBot: true, replyAllowed: true })
+    }
+    return true
   }
 
   async getMedia({ chatId, messageId } = {}) {
@@ -1954,7 +1968,7 @@ export class WhatsAppBridge extends EventEmitter {
       const nonJidMentions = isGroup ? extractNonJidMentions(raw.message) : null
       const replyTo = isGroup ? extractReplyReference(raw.message) : null
       const mediaDownload = extractMediaDownload(raw.message, content.mediaType)
-      if (isGroup) {
+      if (isGroup && !this.ownerOnly) {
         this._refreshBotIdentitySeeds()
         this.botIdentityIds = await this._identityAliases(this.botIdentityIds)
       }
@@ -1980,17 +1994,16 @@ export class WhatsAppBridge extends EventEmitter {
       if (this.ownerOnly) {
         const rule = this.accessPolicy.conversations.get(chatId)
         if (rule && this.accessPolicy.autoReplyEnabled) normalized._activation = rule.after
-        if (!this._conversationAllows(normalized)) delete normalized._activation
+        if (!this._conversationAllows(normalized, { pendingMention: true })) delete normalized._activation
         else if (isGroup) {
           try {
             groupAllowed = await this._currentParticipants(normalized)
+            if (!groupAllowed) delete normalized._activation
           } catch (error) {
             // The container's durable queue rechecks membership before every webhook
             // attempt. Keep the candidate on lookup failure, never on a confirmed denial.
-            groupAllowed = true
             this._logError('Group membership check deferred to delivery', error)
           }
-          if (!groupAllowed) delete normalized._activation
         }
       }
       normalized.senderRole = senderRoleForMessage(normalized, this.ownerIdentities.ownerIds)
@@ -2006,7 +2019,12 @@ export class WhatsAppBridge extends EventEmitter {
         : this.accessPolicy.privateRepliesAfter
       if (replyCutoff !== null && normalized.timestamp <= replyCutoff) continue
       const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
-      if (this.ownerOnly && !eventMessage.replyAllowed) continue
+      if (this.ownerOnly && !eventMessage.replyAllowed) {
+        if (isGroup && this._conversationAllows(normalized, { pendingMention: true })) {
+          this.emit('pendingMention', eventMessage)
+        }
+        continue
+      }
       const key = { ...raw.key }
       this.emit('message', {
         ...eventMessage,
