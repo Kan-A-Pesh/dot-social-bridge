@@ -1,6 +1,6 @@
 # Instagram 個人アカウント／グループ接続（instagrapi）
 
-[English](instagram-private.en.md) | [繁體中文](instagram-private.md) | [日本語](instagram-private.ja.md)
+[English](instagram-private.en.md) | [日本語](instagram-private.ja.md)
 
 これは任意の非公式接続です。独立した `instagrapi` セッションで Instagram 個人アカウントを接続し、DM とグループメッセージを受信して、テキストまたは画像で返信します。Meta App は不要ですが、アカウント制限や利用規約上のリスクがあります。現時点のコードとモックテストは、実 Instagram でのログイン、送受信、デプロイ完了を証明しません。
 

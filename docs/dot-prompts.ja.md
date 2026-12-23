@@ -1,6 +1,6 @@
 # ネイティブ Dot で WhatsApp 自動返信ルールを作成する
 
-[English](dot-prompts.en.md) | [繁體中文](dot-prompts.md) | [日本語](dot-prompts.ja.md)
+[English](dot-prompts.en.md) | [日本語](dot-prompts.ja.md)
 
 この設定では、独立した 2 つのルールを作成します。1 つは確認済み owner との個人チャットだけを処理し、もう 1 つは owner と Bot の両方が在籍し、かつ誰かが実際に Bot を mention した、または Bot のメッセージを信頼できる形で引用したグループメッセージだけを処理します。ネイティブ Dot でルールを手動で作成し、有効化する権限が必要です。bridge はネイティブ Dot ルールを書き込みません。5 段階のルール層は [`permissions.ja.md`](permissions.ja.md) を参照してください。
 

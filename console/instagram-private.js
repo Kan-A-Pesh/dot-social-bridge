@@ -69,15 +69,15 @@
 
   function statusPresentation(status) {
     const presentations = {
-      not_configured: ['未設定', 'neutral', '請先設定登入 helper 提供的私人帳戶 ID。'],
-      connected: ['已連接', 'success', '已核對儲存的 Session 及私人帳戶身份。'],
-      login_required: ['需要登入', 'warning', '請由帳戶本人在伺服器終端機完成登入。'],
-      challenge_required: ['需要驗證', 'warning', '請由帳戶本人在 Instagram 完成安全驗證。'],
-      rate_limited: ['暫時受限', 'danger', '請稍後再重新連接已儲存的 Session。'],
-      error: ['需要處理', 'danger', '連接發生錯誤，請核對帳戶及 Session 狀態。'],
-      paused: ['已暫停', 'warning', 'Session 已保留，自動回覆目前暫停。']
+      not_configured: ['Not configured', 'neutral', 'Enter the private account ID from the login helper first.'],
+      connected: ['Connected', 'success', 'Saved session and private account identity verified.'],
+      login_required: ['Sign-in required', 'warning', 'The account owner must sign in from the server terminal.'],
+      challenge_required: ['Verification required', 'warning', 'The account owner must complete the security check in Instagram.'],
+      rate_limited: ['Rate limited', 'danger', 'Try reconnecting the saved session later.'],
+      error: ['Action required', 'danger', 'Connection failed. Check the account and session status.'],
+      paused: ['Paused', 'warning', 'Session saved. Automatic replies are paused.']
     }
-    return presentations[status] || ['狀態未知', 'neutral', '暫時未能確認私人連接狀態。']
+    return presentations[status] || ['Unknown status', 'neutral', 'Private connection status is currently unavailable.']
   }
 
   function actionButton(text, className, listener) {
@@ -100,8 +100,8 @@
     const usable = ['connected', 'paused'].includes(status)
     setBadge(elements.status, label, tone)
     setText(elements.account, accountId)
-    setText(elements.replies, usable ? (autoReplyEnabled ? '開放' : '暫停') : '未連接')
-    setText(elements.groups, usable ? (groupRepliesEnabled ? (autoReplyEnabled ? '開放' : '待自動回覆開放') : '暫停') : '未連接')
+    setText(elements.replies, usable ? (autoReplyEnabled ? 'Enabled' : 'Paused') : 'Not connected')
+    setText(elements.groups, usable ? (groupRepliesEnabled ? (autoReplyEnabled ? 'Enabled' : 'Waiting for automatic replies') : 'Paused') : 'Not connected')
     setText(elements.statusNote, note)
 
     const configuredAccountId = snapshot.settings.expectedAccountId || ''
@@ -110,13 +110,13 @@
     const configSubmit = elements.configForm.querySelector('button[type="submit"]')
     configSubmit.hidden = Boolean(configuredAccountId)
     configSubmit.disabled = isBusy()
-    elements.configToggle.textContent = configuredAccountId ? '檢視帳戶 ID' : '設定帳戶 ID'
+    elements.configToggle.textContent = configuredAccountId ? 'View account ID' : 'Set account ID'
     elements.configToggle.disabled = isBusy()
     elements.reconnect.disabled = isBusy() || !snapshot.settings.expectedAccountId
     elements.repliesToggle.disabled = isBusy() || !usable
     elements.groupsToggle.disabled = isBusy() || !usable
-    elements.repliesToggle.textContent = autoReplyEnabled ? '暫停自動回覆' : '開放自動回覆'
-    elements.groupsToggle.textContent = groupRepliesEnabled ? '暫停群組回覆' : '開放群組回覆'
+    elements.repliesToggle.textContent = autoReplyEnabled ? 'Pause automatic replies' : 'Enable automatic replies'
+    elements.groupsToggle.textContent = groupRepliesEnabled ? 'Pause group replies' : 'Enable group replies'
   }
 
   function openUserForm(user) {
@@ -162,15 +162,15 @@
       const nameCell = document.createElement('td')
       const name = document.createElement('span')
       name.className = 'user-name'
-      setText(name, user.displayName, '未命名用戶')
+      setText(name, user.displayName, 'Unnamed user')
       const platform = document.createElement('span')
       platform.className = 'platform-label platform-instagram-private'
-      platform.textContent = 'Instagram 私人連接'
+      platform.textContent = 'Instagram private connection'
       nameCell.append(name, platform)
       if (user.observedOnly) {
         const observed = document.createElement('span')
         observed.className = 'sub-label'
-        observed.textContent = '已觀察，尚未儲存權限'
+        observed.textContent = 'Seen, permissions not saved yet'
         nameCell.append(observed)
       }
       const senderCell = document.createElement('td')
@@ -183,7 +183,7 @@
       levelCell.append(level)
       const bindingCell = document.createElement('td')
       const binding = document.createElement('span')
-      setBadge(binding, user.actorIsOwner ? '已綁定擁有人' : (user.observedOnly ? '待設定' : '已設定'), user.actorIsOwner ? 'success' : 'warning')
+      setBadge(binding, user.actorIsOwner ? 'Linked to owner' : (user.observedOnly ? 'Setup pending' : 'Configured'), user.actorIsOwner ? 'success' : 'warning')
       bindingCell.append(binding)
       const actions = document.createElement('td')
       actions.className = 'actions-column'
@@ -191,12 +191,12 @@
       wrap.className = 'row-actions'
       if (confirmingDelete === user.senderId) {
         wrap.append(
-          actionButton('確認刪除', 'button button-danger button-small', () => deleteUser(user)),
-          actionButton('取消', 'button button-secondary button-small', () => { confirmingDelete = null; renderUsers() })
+          actionButton('Confirm deletion', 'button button-danger button-small', () => deleteUser(user)),
+          actionButton('Cancel', 'button button-secondary button-small', () => { confirmingDelete = null; renderUsers() })
         )
       } else {
-        wrap.append(actionButton(user.actorIsOwner ? '檢視' : '編輯', 'button button-secondary button-small', () => openUserForm(user)))
-        if (!user.actorIsOwner && !user.observedOnly) wrap.append(actionButton('刪除', 'button button-danger button-small', () => { confirmingDelete = user.senderId; renderUsers() }))
+        wrap.append(actionButton(user.actorIsOwner ? 'View' : 'Edit', 'button button-secondary button-small', () => openUserForm(user)))
+        if (!user.actorIsOwner && !user.observedOnly) wrap.append(actionButton('Delete', 'button button-danger button-small', () => { confirmingDelete = user.senderId; renderUsers() }))
       }
       actions.append(wrap)
       row.append(nameCell, senderCell, levelCell, bindingCell, actions)
@@ -213,17 +213,17 @@
       const identity = document.createElement('div')
       identity.className = 'group-identity'
       const name = document.createElement('strong')
-      setText(name, group.name || group.displayName, '未命名群組')
+      setText(name, group.name || group.displayName, 'Unnamed group')
       const id = document.createElement('span')
       id.className = 'mono'
       setText(id, group.chatId || group.id)
       identity.append(name, id)
       const label = document.createElement('label')
       const labelText = document.createElement('span')
-      labelText.textContent = '群組級別'
+      labelText.textContent = 'Group level'
       const select = document.createElement('select')
       select.name = 'level'
-      select.setAttribute('aria-label', `${group.name || group.displayName || '群組'}權限級別`)
+      select.setAttribute('aria-label', `${group.name || group.displayName || 'Group'} access level`)
       for (const value of LEVELS) {
         const option = document.createElement('option')
         option.value = value
@@ -232,7 +232,7 @@
         select.append(option)
       }
       label.append(labelText, select)
-      const save = actionButton('儲存', 'button button-secondary button-small', () => {})
+      const save = actionButton('Save', 'button button-secondary button-small', () => {})
       save.type = 'submit'
       form.append(identity, label, save)
       form.addEventListener('submit', (event) => saveGroup(event, group.chatId || group.id))
@@ -247,7 +247,7 @@
     elements.configForm.querySelectorAll('button').forEach((control) => { control.disabled = isBusy() })
     elements.userForm.querySelectorAll('button, select').forEach((control) => { control.disabled = isBusy() })
     if (!isBusy() && editingUser?.actorIsOwner) elements.userForm.elements.level.disabled = true
-    setBadge(elements.permissionsStatus, `${snapshot.users.length} 位用戶・${snapshot.groups.length} 個群組`, 'neutral')
+    setBadge(elements.permissionsStatus, `${snapshot.users.length} users · ${snapshot.groups.length} groups`, 'neutral')
   }
 
   async function refresh({ announce = false } = {}) {
@@ -255,7 +255,7 @@
     await admin.runMutation(async () => {
       snapshot = normalize(await admin.apiRequest('/admin/api/instagram-private'))
       render()
-    }, announce ? 'Instagram 私人連接資料已重新整理。' : '')
+    }, announce ? 'Instagram private connection refreshed.' : '')
   }
 
   async function mutate(action, payload = {}, successMessage) {
@@ -270,7 +270,7 @@
         if (error.status === 409) {
           try { snapshot = normalize(await admin.apiRequest('/admin/api/instagram-private')) } catch {}
           render()
-          error.message = '設定已由另一個操作更新；已重新整理，請再試一次。'
+          error.message = 'Settings changed elsewhere. The latest settings have been loaded. Please try again.'
         }
         throw error
       }
@@ -281,8 +281,8 @@
   function submitConfig(event) {
     event.preventDefault()
     const expectedAccountId = String(new FormData(event.currentTarget).get('expectedAccountId') || '').trim()
-    if (!/^\d{1,64}$/.test(expectedAccountId)) return admin.showNotice('請輸入登入 helper 提供的數字帳戶 ID。')
-    void mutate('configure', { expectedAccountId }, '私人帳戶 ID 已儲存。').then((saved) => { if (saved) elements.configForm.hidden = true })
+    if (!/^\d{1,64}$/.test(expectedAccountId)) return admin.showNotice('Enter the numeric account ID provided by the login helper.')
+    void mutate('configure', { expectedAccountId }, 'Private account ID saved.').then((saved) => { if (saved) elements.configForm.hidden = true })
   }
 
   function submitUser(event) {
@@ -290,29 +290,29 @@
     if (!editingUser || editingUser.actorIsOwner) return
     const data = new FormData(event.currentTarget)
     const level = String(data.get('level') || 'L5')
-    if (!LEVELS.includes(level)) return admin.showNotice('非擁有人權限只可選擇 L2–L5。')
+    if (!LEVELS.includes(level)) return admin.showNotice('Choose a level from L2 to L5 for non-owners.')
     void mutate('save-user', {
       senderId: editingUser.senderId,
       displayName: String(data.get('displayName') || '').trim(),
       level
-    }, '私人連接用戶權限已儲存。').then((saved) => { if (saved) closeUserForm() })
+    }, 'Private connection user permissions saved.').then((saved) => { if (saved) closeUserForm() })
   }
 
   function bindOwner() {
     if (!editingUser || editingUser.actorIsOwner) return
     const ownerId = String(elements.userForm.elements.ownerId.value || '')
-    if (!ownerId) return admin.showNotice('請先選擇 WhatsApp 擁有人。')
-    void mutate('bind-owner', { senderId: editingUser.senderId, ownerId }, '已綁定為 L1 擁有人。').then((saved) => { if (saved) closeUserForm() })
+    if (!ownerId) return admin.showNotice('Select a WhatsApp owner first.')
+    void mutate('bind-owner', { senderId: editingUser.senderId, ownerId }, 'Linked to an L1 owner.').then((saved) => { if (saved) closeUserForm() })
   }
 
   function unbindOwner() {
     if (!editingUser?.actorIsOwner) return
-    void mutate('unbind-owner', { senderId: editingUser.senderId }, '已解除 L1 擁有人綁定。').then((saved) => { if (saved) closeUserForm() })
+    void mutate('unbind-owner', { senderId: editingUser.senderId }, 'L1 owner link removed.').then((saved) => { if (saved) closeUserForm() })
   }
 
   function deleteUser(user = editingUser) {
     if (!user || user.actorIsOwner || user.observedOnly) return
-    void mutate('delete-user', { senderId: user.senderId }, '私人連接用戶權限已刪除。').then((saved) => {
+    void mutate('delete-user', { senderId: user.senderId }, 'Private connection user permissions removed.').then((saved) => {
       if (!saved) return
       confirmingDelete = null
       closeUserForm()
@@ -322,8 +322,8 @@
   function saveGroup(event, chatId) {
     event.preventDefault()
     const level = String(new FormData(event.currentTarget).get('level') || 'L5')
-    if (!chatId || !LEVELS.includes(level)) return admin.showNotice('群組級別只可選擇 L2–L5。')
-    void mutate('save-group', { chatId, level }, '私人群組級別已儲存。')
+    if (!chatId || !LEVELS.includes(level)) return admin.showNotice('Choose a group level from L2 to L5.')
+    void mutate('save-group', { chatId, level }, 'Private group level saved.')
   }
 
   elements.configToggle.addEventListener('click', () => {
@@ -332,9 +332,9 @@
   })
   elements.configCancel.addEventListener('click', () => { elements.configForm.hidden = true; renderChannel() })
   elements.configForm.addEventListener('submit', submitConfig)
-  elements.reconnect.addEventListener('click', () => mutate('reconnect', {}, '已要求重新連接儲存的 Session。'))
-  elements.repliesToggle.addEventListener('click', () => mutate('set-replies', { enabled: snapshot.channel.autoReplyEnabled !== true }, '自動回覆設定已更新。'))
-  elements.groupsToggle.addEventListener('click', () => mutate('set-groups', { enabled: snapshot.channel.groupRepliesEnabled !== true }, '群組回覆設定已更新。'))
+  elements.reconnect.addEventListener('click', () => mutate('reconnect', {}, 'Requested reconnection of the saved session.'))
+  elements.repliesToggle.addEventListener('click', () => mutate('set-replies', { enabled: snapshot.channel.autoReplyEnabled !== true }, 'Automatic reply settings updated.'))
+  elements.groupsToggle.addEventListener('click', () => mutate('set-groups', { enabled: snapshot.channel.groupRepliesEnabled !== true }, 'Group reply settings updated.'))
   elements.userClose.addEventListener('click', closeUserForm)
   elements.userCancel.addEventListener('click', closeUserForm)
   elements.userForm.addEventListener('submit', submitUser)

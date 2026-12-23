@@ -1,6 +1,6 @@
 # Instagram private account and group setup (instagrapi)
 
-[English](instagram-private.en.md) | [繁體中文](instagram-private.md) | [日本語](instagram-private.ja.md)
+[English](instagram-private.en.md) | [Japanese](instagram-private.ja.md)
 
 This optional, unofficial path uses a separate `instagrapi` session to connect an Instagram personal account. It receives direct and group messages and can reply with text or images. It does not need a Meta App, but it may carry account or terms-of-service risk. The code and mocked tests do not establish a successful real Instagram login, message delivery, or deployment.
 

@@ -1,6 +1,6 @@
 # Dot Social Bridge
 
-[English](README.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md)
+[English](README.md) | [日本語](README.ja.md)
 
 ChatGPT Dot をメッセージングやソーシャルプラットフォームに接続するためのガイドとリファレンス実装です。
 

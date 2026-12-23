@@ -22,16 +22,16 @@ await writeFixture("owner-identities.json", {
 await writeFixture("access-policy.json", {
   version: 1,
   userLevels: { [userId]: "L4" },
-  userProfiles: { [userId]: { displayName: "示範協作者", instagramUsername: "demo_collaborator" } },
+  userProfiles: { [userId]: { displayName: "Demo collaborator", instagramUsername: "demo_collaborator" } },
   roomLevels: { [groupId]: "L4" },
 });
 await writeFixture("store.json", {
   version: 1, messages: [], idempotency: {},
-  chats: { [groupId]: { id: groupId, name: "示範專案群組", updatedAt: Date.now(), lastMessage: null } },
+  chats: { [groupId]: { id: groupId, name: "Demo project group", updatedAt: Date.now(), lastMessage: null } },
 });
 
 const logger = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, child() { return this; } };
-const socket = { ev: new EventEmitter(), user: { id: "400000000000004@s.whatsapp.net", name: "Dot 示範帳戶" }, end() {} };
+const socket = { ev: new EventEmitter(), user: { id: "400000000000004@s.whatsapp.net", name: "Dot demo account" }, end() {} };
 const bridge = new WhatsAppBridge({
   dataDir,
   logger,

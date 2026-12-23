@@ -1,6 +1,6 @@
 # Instagram／Facebook の接続
 
-[English](meta-setup.en.md) | [繁體中文](meta-setup.md) | [日本語](meta-setup.ja.md)
+[English](meta-setup.en.md) | [日本語](meta-setup.ja.md)
 
 Instagram プロアカウントの DM と Facebook ページの Messenger は、同じ `/admin` 通信コンソールで管理します。コードには OAuth、Webhook、テキスト／画像返信、権限、MCP Events が含まれます。ローカルのモックテストは通過していますが、実アカウントの認可と送受信の確認は別途必要です。
 
