@@ -400,6 +400,9 @@ function jsonRpcError(id, code, message, data) {
 
 const CONTAINER_TOOLS = TOOLS.filter(tool => !["whatsapp_get_pending_replies", "whatsapp_get_group_info"].includes(tool.name))
   .map(tool => {
+    if (tool.name === "whatsapp_get_media") {
+      return { ...tool, description: "Télécharger une image, une vidéo ou un document du privé du propriétaire uniquement. Le lien expire après cinq minutes." };
+    }
     if (tool.name === "whatsapp_get_messages") {
       return { ...tool, description: "Historique du chat. Pour un groupe ou contact autorisé, fournir sourceMessageId de l’événement et son chatId. Seul le message source peut déclencher une réponse." };
     }

@@ -31,10 +31,16 @@ Conserver le volume dot-data monté sur /data. Il contient des messages, des mé
 
 ## Association et essai
 
-1. Sur /admin en HTTPS, saisir le secret puis scanner le QR depuis les appareils connectés du compte WhatsApp dédié au bot. Baileys est non officiel et le compte peut être restreint. Réserver ce numéro à cet usage, car les outils de lecture peuvent consulter ses conversations.
+1. Sur /admin en HTTPS, saisir le secret puis scanner le QR depuis les appareils connectés du compte WhatsApp dédié au bot. Baileys est non officiel et le compte peut être restreint. Réserver ce numéro à cet usage. Après configuration, les lectures concernent le privé du propriétaire et le contexte d’une demande autorisée dans sa conversation.
 2. Sur le compte ChatGPT concerné, vérifier que les événements MCP sont disponibles, connecter PUBLIC_URL suivi de /mcp avec OAuth et vérifier la présence de whatsapp.message_received.
 3. Depuis le téléphone de la propriétaire, envoyer un message unique au bot. Vérifier avec elle son contenu et son heure. Retrouver le message via whatsapp_list_chats et whatsapp_get_messages. Vérifier fromMe=false et chatId identique à senderId au format chiffres@lid. Ne jamais déduire cet identifiant du numéro de téléphone.
 4. Si cet identifiant figure déjà parmi les utilisateurs de la console, retirer d’abord ce profil de la liste des non-propriétaires. Un conflit bloque le démarrage pour éviter une politique invalide. Mettre cet identifiant dans OWNER_LID et redémarrer le service. Pour la tâche privée du propriétaire, limiter l’abonnement whatsapp.message_received à ce seul chatId dans chatIds. Suivre uniquement la [règle 1](docs/dot-prompts.en.md#rule-1-verified-owner-direct-messages) et fixer la date de début à l’instant de l’activation pour éviter le traitement de l’historique. Demander à Dot de ne répondre que si fromMe=false, senderRole=owner et replyAllowed=true, dans le chat d’origine. Conserver les demandes de confirmation de la plateforme.
 5. Avec son accord, vérifier un texte, une image et un document sans données sensibles, puis vérifier que le bot ne répond pas à un autre compte. Aucun appel n’est prévu.
 
 Pour arrêter le service, le stopper dans Coolify. Pour révoquer les accès, déconnecter l’appareil dans WhatsApp et retirer le connecteur dans ChatGPT. Ne pas supprimer le volume lors d’une mise à jour.
+
+
+## Changement de propriétaire et retour en arrière
+
+- **Changement de propriétaire** — Ne pas vider `OWNER_LID` sur un volume déjà utilisé. Sans propriétaire ni règle active, le mode d’association permet à nouveau au connecteur de lire les privés conservés. Révoquer les anciens accès OAuth et tâches, désactiver les règles puis remplacer directement la valeur par un identifiant vérifié. Pour refaire l’association depuis zéro, utiliser un volume vierge et conserver l’ancien hors ligne.
+- **Retour à la version précédente** — Sauvegarder le volume et désactiver chaque groupe et contact dans l’admin avant de revenir à l’ancienne image. La pause générale ne suffit pas. Vérifier que la clé `conversations` est absente de `access-policy.json`, sinon l’ancienne version refusera de démarrer. Suspendre les tâches Dot correspondantes.

@@ -99,7 +99,7 @@
         ...options
       })
     } catch {
-      throw new Error('無法連接管理 API，請稍後再試。')
+      throw new Error('Connexion à l’administration impossible. Réessaie dans un instant.')
     }
     let data = {}
     try { data = await response.json() } catch { data = {} }
@@ -146,7 +146,7 @@
     elements.refresh.disabled = value
     elements.addUser.disabled = value
     document.querySelectorAll('button, select').forEach((element) => {
-      if (!element.closest('form[action="/admin/logout"]')) element.disabled = value
+      if (!element.closest('form[action="/admin/logout"]')) element.disabled = value || element.dataset.locked === 'true'
     })
     if (!value) {
       if (elements.metaForm?.elements.level) elements.metaForm.elements.level.disabled = Boolean(editingMetaUser?.actorIsOwner)
@@ -440,22 +440,26 @@
     elements.usersEmpty.hidden = whatsappUsers.length + metaUsers.length > 0
   }
 
+  let renderedConversations
+
   function renderConversations() {
     const panel = document.querySelector('#conversations')
     if (!Array.isArray(state.whatsappConversations)) return
     panel.hidden = false
     const list = document.querySelector('#conversation-list')
-    list.replaceChildren()
     const active = state.whatsappConversations.filter(chat => chat.group && chat.mode !== 'off').length
     elements.whatsappGroupStatus.textContent = String(active)
     elements.replyToggle.textContent = state.channels.whatsapp.autoReplyEnabled ? 'Mettre en pause' : 'Reprendre'
     elements.replyEntryState.textContent = state.channels.whatsapp.autoReplyEnabled ? 'Actives' : 'En pause'
     const ready = state.users.some(user => user.isOwner) && state.permissions.valid
-    document.querySelector('#conversation-status').textContent = !ready
-      ? 'Configure le propriétaire et vérifie les permissions avant activation.'
-      : state.channels.whatsapp.autoReplyEnabled
-        ? 'Réponses actives. Enregistre chaque conversation avant de passer à la suivante.'
-        : 'Toutes les réponses sont en pause.'
+    const status = document.querySelector('#conversation-status')
+    if (!ready) status.textContent = 'Configure le propriétaire et vérifie les permissions avant activation.'
+    else if (!state.channels.whatsapp.autoReplyEnabled) status.textContent = 'Toutes les réponses sont en pause.'
+    else status.textContent = 'Réponses actives. Enregistre chaque conversation avant de passer à la suivante.'
+    // A failed save keeps the same snapshot. Preserve the form and its selections.
+    if (renderedConversations === state.whatsappConversations) return
+    renderedConversations = state.whatsappConversations
+    list.replaceChildren()
     for (const group of [true, false]) {
       const chats = state.whatsappConversations.filter(chat => chat.group === group)
       const title = document.createElement('h3')
@@ -502,6 +506,7 @@
         save.type = 'submit'
         save.textContent = 'Enregistrer'
         save.disabled = !ready && chat.mode === 'off'
+        save.dataset.locked = String(save.disabled)
         form.append(identity, mode, save, members)
         if (chat.mode !== 'off') {
           const rule = document.createElement('details')
@@ -640,7 +645,23 @@
   }
 
   async function mutateWhatsapp(action, payload) {
-    const nextState = await apiRequest('/admin/api/console', { method: 'POST', body: whatsappMutationBody(action, payload) })
+    let nextState
+    try {
+      nextState = await apiRequest('/admin/api/console', { method: 'POST', body: whatsappMutationBody(action, payload) })
+    } catch (error) {
+      if (action === 'save-conversation' && error.status) {
+        const messages = {
+          400: 'Vérifie la conversation et les membres sélectionnés.',
+          401: 'Session expirée. Reconnecte-toi.',
+          403: 'Vérifie le propriétaire ou actualise la page.',
+          409: 'Les réglages ont changé. Note ta sélection puis actualise la page.',
+          413: 'La liste dépasse la capacité du fichier de permissions.',
+          429: 'Trop de tentatives. Réessaie dans une minute.'
+        }
+        error.message = messages[error.status] || 'Impossible d’enregistrer les accès. Réessaie plus tard.'
+      }
+      throw error
+    }
     state = nextState
     applyMetaSnapshot(nextState)
     renderState()

@@ -1019,7 +1019,7 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   _canReadDirect(chatId) {
-    // Bootstrap reads identify the first owner. Removing the owner must not expose managed chats.
+    // Bootstrap reads are available only while no owner or conversation rule is configured.
     if (!this.ownerIdentities.valid || GROUP_JID.test(chatId)) return false
     return this.ownerIdentities.ownerIds.has(chatId)
       || (!this.ownerIdentities.ownerIds.size && !this.accessPolicy.conversations.size && this.accessPolicy.valid)
@@ -1050,7 +1050,16 @@ export class WhatsAppBridge extends EventEmitter {
       && this._groupMessageAddressesBot(chatId, message)
   }
 
+  async _resolveBotMention(message) {
+    if (!GROUP_JID.test(message.chatId) || this._mentionedJidsIncludeBot(message._mentionedJids)) return
+    const socket = this.socket
+    this._refreshBotIdentitySeeds()
+    const aliases = await this._identityAliases(this.botIdentityIds)
+    if (socket === this.socket) this.botIdentityIds = aliases
+  }
+
   async _currentParticipants(message) {
+    await this._resolveBotMention(message)
     if (!this._conversationAllows(message)) return false
     if (!GROUP_JID.test(message.chatId)) return true
     const socket = this.socket
@@ -1707,6 +1716,7 @@ export class WhatsAppBridge extends EventEmitter {
       && message.fromMe === false
     ))
     if (!source) throw new Error('dot-auto idempotencyKey does not reference an incoming message in this chat')
+    if (this.ownerOnly) await this._resolveBotMention(source)
     this._validateAutomaticReplyPolicy(source, chatId)
     if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId)) {
       if (requireFreshGroup && !await this._currentParticipants(source)) throw new Error('Conversation access denied')
@@ -1970,7 +1980,10 @@ export class WhatsAppBridge extends EventEmitter {
           try {
             groupAllowed = await this._currentParticipants(normalized)
           } catch (error) {
-            this._logError('Group membership unavailable', error)
+            // The container's durable queue rechecks membership before every webhook
+            // attempt. Keep the candidate on lookup failure, never on a confirmed denial.
+            groupAllowed = true
+            this._logError('Group membership check deferred to delivery', error)
           }
           if (!groupAllowed) delete normalized._activation
         }
