@@ -1,6 +1,6 @@
 # ネイティブ Dot のマルチプラットフォーム接続調査
 
-[English](social-platforms.en.md) | [繁體中文](social-platforms.md) | [日本語](social-platforms.ja.md)
+[English](social-platforms.en.md) | [日本語](social-platforms.ja.md)
 
 確認日：2026-10-18。Instagram プロアカウントの DM、Facebook ページの Messenger、任意の `instagrapi` 個人アカウント DM／グループ経路は、ローカル実装とモックテストまで完了しています。実 Meta OAuth、Instagram Session、送受信は未検証で、まだデプロイされていません。その他のプラットフォームは公開 API の調査・計画段階であり、接続済みとして扱うことはできません。
 

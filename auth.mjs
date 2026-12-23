@@ -43,7 +43,7 @@ function asArray(value) {
 function parseScopes(value, supportedScopes = SCOPES) {
   const scopes = [...new Set(String(value || "").split(/\s+/).filter(Boolean))];
   if (scopes.some((scope) => !supportedScopes.includes(scope))) {
-    throw new OAuthError("invalid_scope", "要求的權限範圍不受支援");
+    throw new OAuthError("invalid_scope", "The requested scope is not supported");
   }
   return scopes;
 }
@@ -53,10 +53,10 @@ function validateRedirectUri(raw, allowLocalRedirects) {
   try {
     url = new URL(raw);
   } catch {
-    throw new OAuthError("invalid_redirect_uri", "redirect_uri 格式無效");
+    throw new OAuthError("invalid_redirect_uri", "redirect_uri is invalid");
   }
   if (url.username || url.password || url.hash) {
-    throw new OAuthError("invalid_redirect_uri", "redirect_uri 不可包含認證資料或 fragment");
+    throw new OAuthError("invalid_redirect_uri", "redirect_uri must not include credentials or a fragment");
   }
   const productionHost = url.protocol === "https:" &&
     (url.hostname === "chatgpt.com" || url.hostname === "chat.openai.com");
@@ -64,7 +64,7 @@ function validateRedirectUri(raw, allowLocalRedirects) {
     (url.protocol === "http:" || url.protocol === "https:") &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1");
   if (!productionHost && !localHost) {
-    throw new OAuthError("invalid_redirect_uri", "redirect_uri 網域不在允許清單");
+    throw new OAuthError("invalid_redirect_uri", "redirect_uri domain is not on the allowlist");
   }
   return url.toString();
 }
@@ -114,8 +114,8 @@ export async function readAdminToken(config = {}) {
   const tokenFile = config.adminTokenFile || process.env.ADMIN_TOKEN_FILE;
   if (tokenFile) {
     const stat = await lstat(tokenFile);
-    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("ADMIN_TOKEN_FILE 必須是一般檔案");
-    if ((stat.mode & 0o077) !== 0) throw new Error("ADMIN_TOKEN_FILE 權限必須為 0600 或更嚴格");
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("ADMIN_TOKEN_FILE must be a regular file");
+    if ((stat.mode & 0o077) !== 0) throw new Error("ADMIN_TOKEN_FILE permissions must be 0600 or stricter");
     return (await readFile(tokenFile, "utf8")).trim();
   }
   return String(process.env.ADMIN_TOKEN || "").trim();
@@ -127,7 +127,7 @@ export async function createAuthManager(config = {}) {
   publicUrl.search = "";
   publicUrl.hash = "";
   if (publicUrl.protocol !== "https:" && !(config.allowInsecureHttp && ["localhost", "127.0.0.1", "::1"].includes(publicUrl.hostname))) {
-    throw new Error("PUBLIC_URL 必須使用 HTTPS");
+    throw new Error("PUBLIC_URL must use HTTPS");
   }
   const issuer = publicUrl.toString().replace(/\/$/, "");
   const resource = `${issuer}/mcp`;
@@ -135,11 +135,11 @@ export async function createAuthManager(config = {}) {
   const statePath = join(dataDir, "auth-state.json");
   const now = config.now || Date.now;
   const adminToken = await readAdminToken(config);
-  if (adminToken.length < 16) throw new Error("ADMIN_TOKEN 至少需要 16 個字元");
+  if (adminToken.length < 16) throw new Error("ADMIN_TOKEN must contain at least 16 characters");
   const allowLocalRedirects = config.allowLocalRedirects === true || process.env.ALLOW_LOCAL_OAUTH_REDIRECTS === "true";
   if (config.additionalScopes !== undefined && (!Array.isArray(config.additionalScopes)
     || config.additionalScopes.some((scope) => typeof scope !== "string" || !ADDITIONAL_SCOPES.has(scope)))) {
-    throw new Error("additionalScopes 包含不受支援的權限");
+    throw new Error("additionalScopes contains unsupported scopes");
   }
   const scopes = [...SCOPES, ...new Set(config.additionalScopes || [])];
 
@@ -148,7 +148,7 @@ export async function createAuthManager(config = {}) {
   let state = emptyState();
   try {
     const stat = await lstat(statePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("OAuth 狀態路徑不安全");
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("OAuth state path is unsafe");
     state = normalizeState(JSON.parse(await readFile(statePath, "utf8")));
     await chmod(statePath, 0o600);
   } catch (error) {
@@ -198,10 +198,10 @@ export async function createAuthManager(config = {}) {
 
   function requireClient(clientId, redirectUri) {
     const client = state.clients[clientId];
-    if (!client) throw new OAuthError("invalid_client", "OAuth client 不存在", 401);
+    if (!client) throw new OAuthError("invalid_client", "OAuth client does not exist", 401);
     const normalized = validateRedirectUri(redirectUri, allowLocalRedirects);
     if (!client.redirectUris.includes(normalized)) {
-      throw new OAuthError("invalid_grant", "redirect_uri 與已登記資料不符");
+      throw new OAuthError("invalid_grant", "redirect_uri does not match the registered URI");
     }
     return { client, redirectUri: normalized };
   }
@@ -209,13 +209,13 @@ export async function createAuthManager(config = {}) {
   function normalizeAuthorization(params) {
     const clientId = String(params.client_id || "");
     const { redirectUri } = requireClient(clientId, String(params.redirect_uri || ""));
-    if (params.response_type !== "code") throw new OAuthError("unsupported_response_type", "只支援 code response type");
+    if (params.response_type !== "code") throw new OAuthError("unsupported_response_type", "Only the code response type is supported");
     if (params.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(String(params.code_challenge || ""))) {
-      throw new OAuthError("invalid_request", "必須使用 PKCE S256");
+      throw new OAuthError("invalid_request", "PKCE with S256 is required");
     }
-    if (String(params.resource || "") !== resource) throw new OAuthError("invalid_target", "resource 不符");
+    if (String(params.resource || "") !== resource) throw new OAuthError("invalid_target", "resource does not match");
     const requestedScopes = parseScopes(params.scope, scopes);
-    if (requestedScopes.length === 0) throw new OAuthError("invalid_scope", "至少需要一項權限");
+    if (requestedScopes.length === 0) throw new OAuthError("invalid_scope", "At least one scope is required");
     return {
       clientId,
       redirectUri,
@@ -260,18 +260,18 @@ export async function createAuthManager(config = {}) {
     },
 
     async registerClient(body) {
-      if (!body || typeof body !== "object" || Array.isArray(body)) throw new OAuthError("invalid_client_metadata", "client metadata 無效");
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new OAuthError("invalid_client_metadata", "client metadata is invalid");
       const redirectUris = [...new Set(asArray(body.redirect_uris).map((uri) => validateRedirectUri(String(uri), allowLocalRedirects)))];
-      if (redirectUris.length === 0 || redirectUris.length > 10) throw new OAuthError("invalid_redirect_uris", "redirect_uris 數量無效");
+      if (redirectUris.length === 0 || redirectUris.length > 10) throw new OAuthError("invalid_redirect_uris", "Provide between 1 and 10 redirect URIs");
       if (body.token_endpoint_auth_method && body.token_endpoint_auth_method !== "none") {
-        throw new OAuthError("invalid_client_metadata", "只支援 public client");
+        throw new OAuthError("invalid_client_metadata", "Only public clients are supported");
       }
       const grants = asArray(body.grant_types || ["authorization_code", "refresh_token"]);
       if (grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant))) {
-        throw new OAuthError("invalid_client_metadata", "grant_types 不受支援");
+        throw new OAuthError("invalid_client_metadata", "grant_types are not supported");
       }
       const responses = asArray(body.response_types || ["code"]);
-      if (responses.length !== 1 || responses[0] !== "code") throw new OAuthError("invalid_client_metadata", "response_types 不受支援");
+      if (responses.length !== 1 || responses[0] !== "code") throw new OAuthError("invalid_client_metadata", "response_types are not supported");
       return mutate(async () => {
         if (Object.keys(state.clients).length >= MAX_CLIENTS) {
           const inUse = new Set([
@@ -282,7 +282,7 @@ export async function createAuthManager(config = {}) {
             client.clientName === "Deployment acceptance" && client.redirectUris.length === 1 &&
             client.redirectUris[0] === "https://chatgpt.com/connector_platform/oauth/callback" &&
             client.createdAt <= now() - REFRESH_LIFETIME_MS && !inUse.has(client.clientId));
-          if (!stale) throw new OAuthError("temporarily_unavailable", "OAuth client 登記數量已達上限", 429);
+          if (!stale) throw new OAuthError("temporarily_unavailable", "OAuth client registration limit reached", 429);
           delete state.clients[stale.clientId];
         }
         const clientId = `client_${secret(24)}`;
@@ -307,7 +307,7 @@ export async function createAuthManager(config = {}) {
       await mutation;
       const request = normalizeAuthorization(params);
       return mutate(async () => {
-        if (!state.clients[request.clientId]) throw new OAuthError("invalid_client", "OAuth client 不存在", 401);
+        if (!state.clients[request.clientId]) throw new OAuthError("invalid_client", "OAuth client does not exist", 401);
         const csrf = secret();
         state.oauthCsrf[sha256(csrf)] = {
           request,
@@ -338,9 +338,9 @@ export async function createAuthManager(config = {}) {
       return mutate(async () => {
         const pending = state.oauthCsrf[csrfHash];
         delete state.oauthCsrf[csrfHash];
-        if (!pending || pending.expiresAt <= now()) throw new OAuthError("invalid_request", "授權頁已過期，請重新開始");
+        if (!pending || pending.expiresAt <= now()) throw new OAuthError("invalid_request", "Authorization page expired. Start again.");
         if (!safeEqual(String(fields.admin_token || ""), adminToken)) {
-          const error = new OAuthError("access_denied", "管理員驗證失敗", 403);
+          const error = new OAuthError("access_denied", "Admin authentication failed", 403);
           error.authorizationRequest = pending.request;
           throw error;
         }
@@ -360,15 +360,15 @@ export async function createAuthManager(config = {}) {
         const codeHash = sha256(String(fields.code || ""));
         return mutate(async () => {
           const grant = state.codes[codeHash];
-          if (!grant || grant.expiresAt <= now()) throw new OAuthError("invalid_grant", "authorization code 無效或已使用");
+          if (!grant || grant.expiresAt <= now()) throw new OAuthError("invalid_grant", "authorization code is invalid or has already been used");
           const { redirectUri } = requireClient(String(fields.client_id || ""), String(fields.redirect_uri || ""));
           if (grant.clientId !== fields.client_id || grant.redirectUri !== redirectUri || String(fields.resource || "") !== grant.resource) {
-            throw new OAuthError("invalid_grant", "authorization code 與請求不符");
+            throw new OAuthError("invalid_grant", "authorization code does not match the request");
           }
           const verifier = String(fields.code_verifier || "");
-          if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) throw new OAuthError("invalid_grant", "PKCE verifier 無效");
+          if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) throw new OAuthError("invalid_grant", "PKCE verifier is invalid");
           const challenge = createHash("sha256").update(verifier).digest("base64url");
-          if (!safeEqual(challenge, grant.codeChallenge)) throw new OAuthError("invalid_grant", "PKCE verifier 無效");
+          if (!safeEqual(challenge, grant.codeChallenge)) throw new OAuthError("invalid_grant", "PKCE verifier is invalid");
           delete state.codes[codeHash];
           return issueTokens(grant.clientId, grant.scopes, grant.resource);
         });
@@ -377,30 +377,30 @@ export async function createAuthManager(config = {}) {
         const refreshHash = sha256(String(fields.refresh_token || ""));
         return mutate(async () => {
           const grant = state.refreshTokens[refreshHash];
-          if (!grant || grant.expiresAt <= now()) throw new OAuthError("invalid_grant", "refresh token 無效");
+          if (!grant || grant.expiresAt <= now()) throw new OAuthError("invalid_grant", "refresh token is invalid");
           if (grant.clientId !== fields.client_id || String(fields.resource || "") !== grant.resource) {
-            throw new OAuthError("invalid_grant", "refresh token 與請求不符");
+            throw new OAuthError("invalid_grant", "refresh token does not match the request");
           }
-          if (!state.clients[String(fields.client_id || "")]) throw new OAuthError("invalid_client", "OAuth client 不存在", 401);
+          if (!state.clients[String(fields.client_id || "")]) throw new OAuthError("invalid_client", "OAuth client does not exist", 401);
           const requested = fields.scope ? parseScopes(fields.scope, scopes) : grant.scopes;
-          if (requested.some((scope) => !grant.scopes.includes(scope))) throw new OAuthError("invalid_scope", "不可擴大 refresh token 權限");
+          if (requested.some((scope) => !grant.scopes.includes(scope))) throw new OAuthError("invalid_scope", "Cannot expand refresh token scopes");
           delete state.refreshTokens[refreshHash];
           return issueTokens(grant.clientId, requested, grant.resource);
         });
       }
-      throw new OAuthError("unsupported_grant_type", "grant_type 不受支援");
+      throw new OAuthError("unsupported_grant_type", "grant_type is not supported");
     },
 
     async authenticateBearer(header, requiredScopes = []) {
       const match = /^Bearer ([A-Za-z0-9_-]{20,})$/.exec(String(header || ""));
-      if (!match) throw new OAuthError("invalid_token", "缺少有效 access token", 401);
+      if (!match) throw new OAuthError("invalid_token", "A valid access token is required", 401);
       return inspect(() => {
         const token = state.accessTokens[sha256(match[1])];
         if (!token || token.expiresAt <= now() || token.resource !== resource) {
-          throw new OAuthError("invalid_token", "access token 無效或已過期", 401);
+          throw new OAuthError("invalid_token", "access token is invalid or has expired", 401);
         }
         if (requiredScopes.some((scope) => !token.scopes.includes(scope))) {
-          const error = new OAuthError("insufficient_scope", "access token 權限不足", 403);
+          const error = new OAuthError("insufficient_scope", "access token has insufficient scope", 403);
           error.requiredScopes = [...requiredScopes];
           throw error;
         }
@@ -409,7 +409,7 @@ export async function createAuthManager(config = {}) {
     },
 
     async createAdminSession(presentedToken) {
-      if (!safeEqual(String(presentedToken || ""), adminToken)) throw new OAuthError("access_denied", "管理員驗證失敗", 403);
+      if (!safeEqual(String(presentedToken || ""), adminToken)) throw new OAuthError("access_denied", "Admin authentication failed", 403);
       return mutate(async () => {
         const session = secret();
         state.adminSessions[sha256(session)] = { createdAt: now(), expiresAt: now() + 12 * 60 * 60_000 };
@@ -421,7 +421,7 @@ export async function createAuthManager(config = {}) {
       const sessionHash = sha256(String(session || ""));
       return inspect(() => {
         const record = state.adminSessions[sessionHash];
-        if (!record || record.expiresAt <= now()) throw new OAuthError("access_denied", "管理員登入已失效", 401);
+        if (!record || record.expiresAt <= now()) throw new OAuthError("access_denied", "Admin session expired", 401);
         return sessionHash;
       });
     },
@@ -442,7 +442,7 @@ export async function createAuthManager(config = {}) {
         const record = state.adminCsrf[csrfHash];
         delete state.adminCsrf[csrfHash];
         if (!record || record.expiresAt <= now() || !safeEqual(record.sessionHash, sessionHash)) {
-          throw new OAuthError("invalid_request", "CSRF token 無效或已使用", 403);
+          throw new OAuthError("invalid_request", "CSRF token is invalid or has already been used", 403);
         }
         return true;
       });

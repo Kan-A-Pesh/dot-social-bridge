@@ -1,6 +1,6 @@
 # Instagram / Facebook setup
 
-[English](meta-setup.en.md) | [繁體中文](meta-setup.md) | [日本語](meta-setup.ja.md)
+[English](meta-setup.en.md) | [Japanese](meta-setup.ja.md)
 
 Instagram professional DMs and Facebook Page Messenger share the `/admin` communications console. The code includes OAuth, webhooks, text/image replies, permissions, and MCP Events. Local mocked tests pass; real account authorization and message delivery still require acceptance testing.
 

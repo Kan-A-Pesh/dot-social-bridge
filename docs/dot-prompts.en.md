@@ -1,6 +1,6 @@
 # Create WhatsApp Auto-Reply Rules in Native Dot
 
-[English](dot-prompts.en.md) | [繁體中文](dot-prompts.md) | [日本語](dot-prompts.ja.md)
+[English](dot-prompts.en.md) | [Japanese](dot-prompts.ja.md)
 
 This configuration creates two independent rules: one handles only verified owner direct messages; the other handles only group messages when both the owner and Bot are present and someone genuinely mentions the Bot or makes a trusted reply to a Bot message. You must have permission to create and enable rules manually in native Dot. The bridge does not write native Dot rules; its five-level rules layer is documented in [`permissions.en.md`](permissions.en.md).
 

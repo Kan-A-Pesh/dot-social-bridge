@@ -1,6 +1,6 @@
 # Native Dot Multi-Platform Integration Research
 
-[English](social-platforms.en.md) | [繁體中文](social-platforms.md) | [日本語](social-platforms.ja.md)
+[English](social-platforms.en.md) | [Japanese](social-platforms.ja.md)
 
 Verified on 2026-10-18. Instagram professional DMs, Facebook Page Messenger, and the optional `instagrapi` personal-account DM/group path have local implementations with mocked tests. Real Meta OAuth, Instagram sessions, and message delivery remain unaccepted, and the work is not deployed. The remaining platforms are still public-API research and planned work; they must not be treated as connected.
 

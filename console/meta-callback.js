@@ -27,11 +27,11 @@
 
   async function completeAuthorization() {
     if (!['instagram', 'facebook'].includes(platform)) {
-      finish('授權頁面無效', '請返回控制台重新開始授權。')
+      finish('Invalid authorization page', 'Return to the console and restart authorization.')
       return
     }
     if (providerError || !code || code.length > 4096 || !oauthState || oauthState.length > 512) {
-      finish('授權未完成', '授權已取消或未完成，請返回控制台重新嘗試。')
+      finish('Authorization incomplete', 'Authorization was canceled or left unfinished. Return to the console and try again.')
       return
     }
 
@@ -39,16 +39,16 @@
     try {
       initialResponse = await fetch('/admin/api/meta', { credentials: 'same-origin' })
     } catch {
-      finish('暫時無法連接', '請返回控制台稍後再試。')
+      finish('Connection unavailable', 'Return to the console and try again later.')
       return
     }
     const initial = await readJson(initialResponse)
     if (initialResponse.status === 401) {
-      finish('需要重新登入', '管理員登入已過期。重新登入後，請再次開始授權。')
+      finish('Sign in again', 'Your admin session expired. Sign in and restart authorization.')
       return
     }
     if (!initialResponse.ok || typeof initial.csrf !== 'string' || !initial.csrf) {
-      finish('無法確認授權', '請返回控制台重新開始授權。')
+      finish('Unable to verify authorization', 'Return to the console and restart authorization.')
       return
     }
 
@@ -61,21 +61,21 @@
         body: JSON.stringify({ action: 'complete-oauth', platform, code, state: oauthState, csrf: initial.csrf })
       })
     } catch {
-      finish('暫時無法連接', '請返回控制台稍後再試。')
+      finish('Connection unavailable', 'Return to the console and try again later.')
       return
     }
     await readJson(response)
     if (response.status === 401) {
-      finish('需要重新登入', '管理員登入已過期。重新登入後，請再次開始授權。')
+      finish('Sign in again', 'Your admin session expired. Sign in and restart authorization.')
       return
     }
     if (!response.ok) {
-      finish('授權未能完成', '授權資料可能已過期或已使用，請返回控制台重新開始。')
+      finish('Authorization failed', 'The authorization details may have expired or already been used. Return to the console and start again.')
       return
     }
     finish(
-      '授權完成',
-      platform === 'facebook' ? '請返回控制台選擇要連接的 Facebook 專頁。' : 'Instagram 專業帳戶已連接。',
+      'Authorization complete',
+      platform === 'facebook' ? 'Return to the console and select the Facebook Page to connect.' : 'Instagram professional account connected.',
       true
     )
   }

@@ -22,8 +22,8 @@ export const INSTAGRAM_PRIVATE_TOOLS = Object.entries(SPECS).map(([operation, sp
   name: `instagram_private_${operation}`,
   title: `Instagram instagrapi ${operation}`,
   description: spec.write
-    ? "回覆 instagrapi 來源的同一私訊或群組，必須指定 sourceMessageId。文字與圖片共用來源防重，結果不明不可換 key 重試。群組只使用同群及公開資料；保留 Auto-review。"
-    : "讀取獨立 instagrapi session 的資料；私人 numeric ID／thread ID 不可與官方 IGSID 混用。permission 只屬規則層，未驗證原生 Dot 記憶硬隔離。",
+    ? "Reply to the same instagrapi direct chat or group using sourceMessageId. Text and images share source deduplication. Never retry with a different key after an uncertain result. In groups, use only information visible in that group or public information. Keep Auto-review enabled."
+    : "Read data from the separate instagrapi session. Never mix private numeric IDs or thread IDs with official IGSIDs. The permission field describes rules only. Isolation of native Dot memory is unverified.",
   inputSchema: { type: "object", properties: spec.properties, required: spec.required, additionalProperties: false },
   annotations: { readOnlyHint: !spec.write, destructiveHint: false, openWorldHint: Boolean(spec.write), idempotentHint: true },
   securitySchemes: [{ type: "oauth2", scopes: [`instagram.private.${spec.write ? "send" : "read"}`] }],

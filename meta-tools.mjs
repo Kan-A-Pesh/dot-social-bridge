@@ -10,21 +10,21 @@ const ID = { type: "string", minLength: 1, maxLength: 500 };
 const CHAT = { type: "string", minLength: 1, maxLength: 160 };
 const KEY = { type: "string", minLength: 8, maxLength: 128 };
 const OPERATIONS = {
-  status: { title: "連線狀態", properties: {}, required: [] },
-  list_chats: { title: "對話清單", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } }, required: [] },
-  get_messages: { title: "讀取訊息", properties: { chatId: CHAT, limit: { type: "integer", minimum: 1, maximum: 100 } }, required: ["chatId"] },
-  get_pending_replies: { title: "待回覆訊息", properties: { after: { type: "integer", minimum: 1 }, limit: { type: "integer", minimum: 1, maximum: 20 } }, required: ["after"] },
-  get_media: { title: "讀取媒體", properties: { chatId: CHAT, messageId: ID }, required: ["chatId", "messageId"] },
-  send_text: { title: "回覆文字", properties: { chatId: CHAT, sourceMessageId: ID, text: { type: "string", minLength: 1, maxLength: 2000 }, idempotencyKey: KEY }, required: ["chatId", "sourceMessageId", "text", "idempotencyKey"], write: true },
-  send_image: { title: "回覆圖片", properties: { chatId: CHAT, sourceMessageId: ID, file: FILE_SCHEMA, idempotencyKey: KEY }, required: ["chatId", "sourceMessageId", "file", "idempotencyKey"], write: true },
+  status: { title: "Connection status", properties: {}, required: [] },
+  list_chats: { title: "List chats", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } }, required: [] },
+  get_messages: { title: "Read messages", properties: { chatId: CHAT, limit: { type: "integer", minimum: 1, maximum: 100 } }, required: ["chatId"] },
+  get_pending_replies: { title: "Pending replies", properties: { after: { type: "integer", minimum: 1 }, limit: { type: "integer", minimum: 1, maximum: 20 } }, required: ["after"] },
+  get_media: { title: "Get media", properties: { chatId: CHAT, messageId: ID }, required: ["chatId", "messageId"] },
+  send_text: { title: "Reply with text", properties: { chatId: CHAT, sourceMessageId: ID, text: { type: "string", minLength: 1, maxLength: 2000 }, idempotencyKey: KEY }, required: ["chatId", "sourceMessageId", "text", "idempotencyKey"], write: true },
+  send_image: { title: "Reply with an image", properties: { chatId: CHAT, sourceMessageId: ID, file: FILE_SCHEMA, idempotencyKey: KEY }, required: ["chatId", "sourceMessageId", "file", "idempotencyKey"], write: true },
 };
 
 export const META_TOOLS = ["instagram", "facebook"].flatMap((platform) => Object.entries(OPERATIONS).map(([operation, spec]) => ({
   name: `${platform}_${operation}`,
-  title: `${platform === "instagram" ? "Instagram" : "Facebook 粉專"} ${spec.title}`,
+  title: `${platform === "instagram" ? "Instagram" : "Facebook Page"} ${spec.title}`,
   description: spec.write
-    ? "只回覆已收到的同一私人對話訊息；須提供 sourceMessageId 及冪等鍵，保留平台回覆窗口、暫停、生效時間及 Auto-review。身份僅按橋接器 permission 判定；L5 只使用公開安全資料。"
-    : "讀取此平台已授權帳戶的橋接資料。permission 為伺服器按 ID 重算的規則層；不代表原生 Dot 記憶已硬隔離。",
+    ? "Reply only to an incoming message in the same private chat. Require sourceMessageId and an idempotency key. Respect the platform reply window, pauses, activation time and Auto-review. Determine identity only from the bridge permission field. At L5, use only information safe to share publicly."
+    : "Read bridge data for the authorized account on this platform. The server recomputes permission from IDs. These rules do not guarantee isolation of native Dot memory.",
   inputSchema: { type: "object", properties: spec.properties, required: spec.required, additionalProperties: false },
   annotations: { readOnlyHint: !spec.write, destructiveHint: false, openWorldHint: Boolean(spec.write), idempotentHint: true },
   securitySchemes: [{ type: "oauth2", scopes: [`${platform}.${spec.write ? "send" : "read"}`] }],
