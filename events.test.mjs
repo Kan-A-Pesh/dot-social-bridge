@@ -843,3 +843,49 @@ test("verified group delivery retries a 503 past the old membership deadline", a
   assert.equal(manager.health.failedDeliveries, 0);
   assert.equal(manager.health.lastDeliveryError, null);
 });
+
+test("family event subscriptions stay on the authorized chat after changing credentials", async t => {
+  const { familyAccess, familyConfig } = await import("./family.mjs");
+  const env = { FAMILY_GROUP_ID: CHAT_B, FAMILY_PEER_LID: "123456@lid", OWNER_LID, FAMILY_GROUP_TOKEN: "a".repeat(40) };
+  assert.equal(familyConfig({}), null);
+  assert.throws(() => familyConfig({ ...env, FAMILY_PEER_LID: OWNER_LID }));
+  assert.throws(() => familyConfig({ ...env, FAMILY_GROUP_TOKEN: "" }));
+  let family = familyConfig(env);
+  const owner = "family-owner-" + family.version;
+  const group = "family-group-" + family.version;
+  const ctx = await fixture({ exactChatOnly: true, transport: echoVerification,
+    allowsChat: (id, chat) => familyAccess(family, id, chat) });
+  t.after(() => ctx.cleanup());
+  await ctx.manager.start();
+  await assert.rejects(ctx.manager.subscribe(subscription([OWNER_LID]), group));
+  await assert.rejects(ctx.manager.subscribe(subscription([CHAT_B]), owner));
+  await assert.rejects(ctx.manager.subscribe(subscription([CHAT_B]), "owner"));
+  await ctx.manager.subscribe(subscription([CHAT_B]), group);
+  await ctx.manager.subscribe(subscription([OWNER_LID]), owner);
+  family = familyConfig({ ...env, FAMILY_GROUP_TOKEN: "b".repeat(40) });
+  assert.equal((await ctx.manager.publish(message({ chatId: CHAT_B, replyAllowed: true, mentionsBot: true }))).queued, 0);
+});
+
+test("family subscriptions stay retired when their configuration is restored", async t => {
+  const { familyAccess, familyConfig } = await import("./family.mjs");
+  const enabled = familyConfig({ FAMILY_GROUP_ID: CHAT_B, FAMILY_PEER_LID: "123456@lid", OWNER_LID, FAMILY_GROUP_TOKEN: "a".repeat(40) });
+  let family = enabled;
+  const ctx = await fixture({ exactChatOnly: true, transport: echoVerification,
+    allowsChat: (id, chat) => familyAccess(family, id, chat) });
+  t.after(() => ctx.cleanup());
+  await ctx.manager.start();
+  await ctx.manager.subscribe(subscription([CHAT_B]), "family-group-" + enabled.version);
+  await ctx.manager.subscribe(subscription([OWNER_LID]), "family-owner-" + enabled.version);
+  const restart = async next => {
+    await ctx.manager.stop();
+    family = next;
+    await ctx.manager.start();
+    // Read the file now: stopping the manager would save the state by itself.
+    const saved = JSON.parse(await fs.readFile(ctx.manager.statePath, "utf8")).subscriptions.length;
+    assert.equal(ctx.manager.stats().subscriptions, saved);
+    return saved;
+  };
+  assert.equal(await restart(enabled), 2);
+  assert.equal(await restart(null), 0);
+  assert.equal(await restart(enabled), 0);
+});

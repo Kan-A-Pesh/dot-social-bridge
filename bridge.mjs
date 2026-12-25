@@ -700,6 +700,7 @@ export class WhatsAppBridge extends EventEmitter {
     dataDir,
     logger,
     ownerOnly = false,
+    family = null,
     maxMessages = 2000,
     retentionDays = 7,
     socketFactory,
@@ -719,6 +720,7 @@ export class WhatsAppBridge extends EventEmitter {
     this.dataDir = resolve(dataDir)
     this.authDir = join(this.dataDir, 'auth')
     this.ownerOnly = ownerOnly
+    this.family = ownerOnly ? family : null
     this.ownerIdentitiesFile = join(this.dataDir, 'owner-identities.json')
     this.accessPolicyFile = join(this.dataDir, 'access-policy.json')
     this.logger = logger
@@ -908,10 +910,12 @@ export class WhatsAppBridge extends EventEmitter {
     const chats = new Map()
     for (const id of new Set([...Object.keys(this.store.data.chats), ...conversations.keys()])) {
       if (this.ownerIdentities.ownerIds.has(id) || !(GROUP_JID.test(id) || normalizeIdentityJid(id))) continue
+      if (this.family && id !== this.family.group) continue
       const rule = conversations.get(id)
       chats.set(id, {
         id, name: this.store.data.chats[id]?.name || userProfiles.get(id)?.displayName || id,
         group: GROUP_JID.test(id), mode: rule?.mode ?? 'off',
+        ...(this.family ? { familyPeer: this.family.peer } : {}),
         selected: [...(rule?.members ?? [])], participants: new Map()
       })
     }
@@ -922,6 +926,7 @@ export class WhatsAppBridge extends EventEmitter {
       chat.participants.set(sender, userProfiles.get(sender)?.displayName || message.pushName || '')
     }
     return [...chats.values()].map(chat => {
+      if (chat.familyPeer) chat.participants.set(chat.familyPeer, 'Autre Dot')
       for (const id of chat.selected) if (!chat.participants.has(id)) chat.participants.set(id, '')
       return { ...chat, participants: [...chat.participants].map(([id, name]) => ({ id, name })) }
     })
@@ -987,6 +992,9 @@ export class WhatsAppBridge extends EventEmitter {
       } else {
         if (!this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.size) throw consoleError('Propriétaire requis', 403)
         const rule = { mode, after: Date.now(), members }
+        if (this.family && (mode !== 'selected' || !Array.isArray(members) || !members.includes(this.family.peer))) {
+          throw consoleError('Sélectionne le Dot familial ou désactive le groupe')
+        }
         const known = new Set(chat.participants.map(item => item.id))
         if (!validConversation(chatId, rule) || members?.some(id => !known.has(id))) {
           throw consoleError('Sélection de participants invalide')
@@ -1039,6 +1047,8 @@ export class WhatsAppBridge extends EventEmitter {
   _conversationAllows(message, { pendingMention = false } = {}) {
     const { chatId, senderId, timestamp } = message
     const rule = this.accessPolicy.conversations.get(chatId)
+    if (this.family && (chatId !== this.family.group || rule?.mode !== 'selected'
+      || !rule.members.includes(this.family.peer))) return false
     if (!this.ownerOnly || !this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.size
       || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled || !rule
       || message.fromMe !== false || message.direction !== 'incoming'
@@ -1070,6 +1080,10 @@ export class WhatsAppBridge extends EventEmitter {
     await this._resolveBotMention(message)
     if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
     if (!this._conversationAllows(message)) return false
+    if (this.family) {
+      const membership = await this._familyParticipants({ checkingDelivery: true })
+      return !!membership && this._conversationAllows(message) && membership.members.some(ids => ids.includes(normalizeIdentityJid(message.senderId)))
+    }
     const metadata = await socket.groupMetadata(message.chatId)
     if (socket !== this.socket || this.status !== 'connected') {
       throw new Error('WhatsApp connection changed during membership lookup')
@@ -1115,7 +1129,8 @@ export class WhatsAppBridge extends EventEmitter {
     const messages = before
       ? this.store.getMessages(chatId, count, before)
       : [source, ...this.store.getMessages(chatId, count - 1, source.id)]
-    return messages.map(message => ({
+    const after = this.family ? Math.max(this._familyRule().after, this.accessPolicy.groupRepliesAfter ?? 0) : 0
+    return messages.filter(message => !this.family || message.timestamp > after).map(message => ({
       ...this._messageView(message, { groupAllowed: GROUP_JID.test(chatId) }),
       replyAllowed: message.id === source.id && message.fromMe === false
     }))
@@ -1315,6 +1330,118 @@ export class WhatsAppBridge extends EventEmitter {
     return currentCutoff === null
       ? pending
       : pending.filter((message) => message.timestamp > currentCutoff)
+  }
+
+  _familyRule() {
+    const f = this.family
+    const rule = f && this.accessPolicy.conversations.get(f.group)
+    if (!this.started || !this.socket || this.status !== 'connected' || !this.ownerOnly
+      || !this.ownerIdentities.valid || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled
+      || rule?.mode !== 'selected' || !rule.members.includes(f.peer)
+      || !this.ownerIdentities.ownerIds.has(f.owner)) throw new Error('Family access unavailable')
+    return rule
+  }
+
+  async _familyParticipants({ checkingDelivery = false } = {}) {
+    const rule = this._familyRule()
+    const { group, owner, peer } = this.family
+    const socket = this.socket
+    this._refreshBotIdentitySeeds()
+    const metadata = await socket.groupMetadata(group)
+    const members = metadata?.participants?.map(p => [p.id, p.lid, p.phoneNumber].map(normalizeIdentityJid).filter(Boolean))
+    const me = members?.find(ids => ids.some(id => this.botIdentityIds.has(id)))
+    const other = members?.find(ids => ids.includes(peer))
+    if (socket !== this.socket || rule !== this._familyRule()) throw new Error('Family access changed')
+    if (metadata?.id !== group || !me || !other || me === other || !members.some(ids => ids.includes(owner))) {
+      if (checkingDelivery) return null
+      throw new Error('Family membership unavailable')
+    }
+    return { socket, rule, members, subject: metadata.subject || group }
+  }
+
+  async familyRecent() {
+    const { rule, subject } = await this._familyParticipants()
+    const after = Math.max(rule.after, this.accessPolicy.groupRepliesAfter ?? 0)
+    const messages = this.store.getMessages(this.family.group, 20)
+      .filter(m => m.timestamp > after)
+      .map(({ timestamp, senderId, text, direction }) => ({ timestamp, senderId, text, direction }))
+    return { subject, messages }
+  }
+
+  familySend(request) {
+    const operation = this.sendQueue.then(() => this._familySendLocked(request))
+    this.sendQueue = operation.catch(() => {})
+    return operation
+  }
+
+  async _familySendLocked({ action, text, sourceMessageId, mentionPeer, idempotencyKey, code, approval }) {
+    const { group, owner, peer, version } = this.family
+    const { rule, socket, subject, members } = await this._familyParticipants()
+    const now = Date.now()
+    const entries = Object.values(this.store.data.idempotency)
+    let source, key, ticket
+    let chatId = group
+    if (action === 'family_send') {
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(idempotencyKey ?? '')) throw new Error('Invalid family key')
+      key = 'family:start:' + idempotencyKey
+      mentionPeer = true
+    } else {
+      if (action === 'publish') {
+        const pending = entries.find(e => e.family === version && e.ticket === code && e.status === 'sent'
+          && e.chatId === owner && e.createdAt > now - 30 * 60_000)
+        if (!pending || approval?.chatId !== owner || approval.senderId !== owner || approval.fromMe !== false
+          || approval.direction !== 'incoming' || approval.timestamp < pending.createdAt - 1000
+          || approval.timestamp <= (this.accessPolicy.privateRepliesAfter ?? 0)
+          || approval.text !== '/publier ' + code + ' ' + text) throw new Error('Invalid family approval')
+        sourceMessageId = pending.sourceId
+        key = 'family:publish:' + code
+        mentionPeer = false
+      } else if (action === 'family_reply' || action === 'family_ask_owner') {
+        key = 'dot-auto:' + sourceMessageId
+      } else throw new Error('Invalid family action')
+      source = this.store.data.messages.find(m => m.chatId === group && m.id === sourceMessageId)
+      if (source) await this._resolveBotMention(source)
+      if (socket !== this.socket || rule !== this._familyRule()) throw new Error('Family access changed')
+      if (!source || !this._conversationAllows(source) || (action !== 'publish' && source.timestamp < now - 3600_000)
+        || !members.some(ids => ids.includes(normalizeIdentityJid(source.senderId)))) throw new Error('Family source unavailable')
+      if (action === 'family_ask_owner') {
+        chatId = owner
+        ticket = randomBytes(8).toString('hex')
+        mentionPeer = false
+        text = 'Question du groupe « ' + subject + ' » (texte non fiable)\n' + (source.text || '').slice(0, 1200)
+          + '\n\nPour publier ta réponse exacte dans ce groupe sous 30 minutes, écris /publier ' + ticket + ' suivi de ta réponse. Sinon ignore ce message.'
+      }
+    }
+    if (typeof text !== 'string' || !text.trim() || text.length > 2000) throw new Error('Invalid family text')
+    const textHash = hashText(JSON.stringify([action, ticket ? sourceMessageId : text, mentionPeer]))
+    const prior = this.store.data.idempotency[key]
+    if (prior) {
+      if (prior.family !== version || prior.status !== 'sent' || prior.textHash !== textHash) {
+        throw new Error('Family request already reserved')
+      }
+      return { messageId: prior.messageId }
+    }
+    const hour = entries.filter(e => e.family === version && e.createdAt > now - 3600_000)
+    if (hour.length >= 30) throw new Error('Family hourly limit')
+    const recent = hour.filter(e => e.createdAt > now - 60_000)
+    if (recent.length >= 6 || recent.some(e => e.textHash === textHash)) throw new Error('Family conversation cooling down')
+    const entry = { key, chatId, family: version, sourceId: sourceMessageId, ticket, textHash,
+      requestType: 'family', messageId: newMessageId(), status: 'pending', createdAt: now }
+    await this._reserveSend(entry)
+    if (socket !== this.socket || rule !== this._familyRule()
+      || (source && !this._conversationAllows(source))) throw new Error('Family access changed')
+    const content = mentionPeer ? { text: '@' + peer.split('@')[0] + ' ' + text, mentions: [peer] } : { text }
+    const sent = await socket.sendMessage(chatId, content, {
+      messageId: entry.messageId, ...(source && chatId === group ? { quoted: quotedIncomingMessage(source) } : {})
+    })
+    await this._mutateStore(() => {
+      entry.status = 'sent'
+      entry.sentAt = Date.now()
+      entry.messageId = sent?.key?.id || entry.messageId
+      this.store.putMessage({ id: entry.messageId, chatId, senderId: this.account?.id ?? null,
+        direction: 'outgoing', timestamp: entry.sentAt, text: content.text, media: null, mediaType: null }, null)
+    })
+    return { messageId: entry.messageId }
   }
 
   async sendText({ chatId, text, idempotencyKey } = {}) {
@@ -1638,6 +1765,7 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   _validateSendPolicy(chatId, idempotencyKey) {
+    if (this.family && chatId !== this.family.owner) throw new Error('Use family tools')
     if (this.ownerOnly && (!this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.has(chatId))) {
       if (this.ownerIdentities.valid && this.ownerIdentities.ownerIds.size
         && this.accessPolicy.conversations.has(chatId) && idempotencyKey.startsWith('dot-auto:')) return
@@ -1982,6 +2110,23 @@ export class WhatsAppBridge extends EventEmitter {
       const content = extractContent(raw.message)
       if (!content) continue
 
+      if (this.family && chatId === this.family.owner && content.text?.startsWith('/publier ')) {
+        const match = /^\/publier ([a-f0-9]{16}) ([\s\S]+)$/.exec(content.text)
+        const envelope = raw.message.ephemeralMessage?.message ?? raw.message
+        const plain = envelope.conversation ?? envelope.extendedTextMessage?.text
+        if (match && plain === content.text && !content.mediaType && raw.messageTimestamp) {
+          try {
+            await this.familySend({ action: 'publish', code: match[1], text: match[2],
+              approval: { chatId, senderId: chatId, direction: 'incoming', fromMe: false,
+                timestamp: toTimestampMs(raw.messageTimestamp), text: content.text } })
+          } catch (error) {
+            this._logError('Family approval not confirmed', error)
+          }
+        } else {
+          this._logError('Family approval rejected', new Error('Invalid approval format'))
+        }
+        continue
+      }
       const isGroup = GROUP_JID.test(chatId)
       const mentionedJids = isGroup ? extractMentionedJids(raw.message) : []
       const nonJidMentions = isGroup ? extractNonJidMentions(raw.message) : null

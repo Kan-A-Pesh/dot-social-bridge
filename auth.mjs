@@ -135,6 +135,12 @@ export async function createAuthManager(config = {}) {
   const statePath = join(dataDir, "auth-state.json");
   const now = config.now || Date.now;
   const adminToken = await readAdminToken(config);
+  const family = config.family;
+  if (family && (!config.groupToken || config.groupToken.length < 32 || safeEqual(config.groupToken, adminToken))) {
+    throw new Error("Separate family credentials are required");
+  }
+  const ownerId = family ? "family-owner-" + family.version : "owner";
+  const groupId = family ? "family-group-" + family.version : null;
   if (adminToken.length < 16) throw new Error("ADMIN_TOKEN must contain at least 16 characters");
   const allowLocalRedirects = config.allowLocalRedirects === true || process.env.ALLOW_LOCAL_OAUTH_REDIRECTS === "true";
   if (config.additionalScopes !== undefined && (!Array.isArray(config.additionalScopes)
@@ -168,6 +174,18 @@ export async function createAuthManager(config = {}) {
     await rename(temporary, statePath);
     await chmod(statePath, 0o600);
   }
+
+  // Grants of another configuration are removed at startup, so restoring that
+  // configuration later cannot reactivate them.
+  let retired = false;
+  for (const collection of ["codes", "accessTokens", "refreshTokens"]) {
+    for (const [key, grant] of Object.entries(state[collection])) {
+      if ([ownerId, groupId].includes(grant?.principal ?? "owner")) continue;
+      delete state[collection][key];
+      retired = true;
+    }
+  }
+  if (retired) await persist();
 
   async function mutate(operation) {
     const previous = mutation;
@@ -339,7 +357,8 @@ export async function createAuthManager(config = {}) {
         const pending = state.oauthCsrf[csrfHash];
         delete state.oauthCsrf[csrfHash];
         if (!pending || pending.expiresAt <= now()) throw new OAuthError("invalid_request", "Authorization page expired. Start again.");
-        if (!safeEqual(String(fields.admin_token || ""), adminToken)) {
+        const groupLogin = family && safeEqual(String(fields.admin_token || ""), config.groupToken);
+        if (!groupLogin && !safeEqual(String(fields.admin_token || ""), adminToken)) {
           const error = new OAuthError("access_denied", "Admin authentication failed", 403);
           error.authorizationRequest = pending.request;
           throw error;
@@ -347,6 +366,7 @@ export async function createAuthManager(config = {}) {
         const code = secret();
         state.codes[sha256(code)] = {
           ...pending.request,
+          principal: groupLogin ? groupId : ownerId,
           createdAt: now(),
           expiresAt: now() + 5 * 60_000,
         };
@@ -370,7 +390,7 @@ export async function createAuthManager(config = {}) {
           const challenge = createHash("sha256").update(verifier).digest("base64url");
           if (!safeEqual(challenge, grant.codeChallenge)) throw new OAuthError("invalid_grant", "PKCE verifier is invalid");
           delete state.codes[codeHash];
-          return issueTokens(grant.clientId, grant.scopes, grant.resource);
+          return issueTokens(grant.clientId, grant.scopes, grant.resource, grant.principal);
         });
       }
       if (grantType === "refresh_token") {
@@ -385,7 +405,7 @@ export async function createAuthManager(config = {}) {
           const requested = fields.scope ? parseScopes(fields.scope, scopes) : grant.scopes;
           if (requested.some((scope) => !grant.scopes.includes(scope))) throw new OAuthError("invalid_scope", "Cannot expand refresh token scopes");
           delete state.refreshTokens[refreshHash];
-          return issueTokens(grant.clientId, requested, grant.resource);
+          return issueTokens(grant.clientId, requested, grant.resource, grant.principal);
         });
       }
       throw new OAuthError("unsupported_grant_type", "grant_type is not supported");
@@ -404,7 +424,9 @@ export async function createAuthManager(config = {}) {
           error.requiredScopes = [...requiredScopes];
           throw error;
         }
-        return { id: "owner", scopes: [...token.scopes], clientId: token.clientId };
+        const id = token.principal ?? "owner";
+        if (id !== ownerId && id !== groupId) throw new OAuthError("invalid_token", "Reconnect WhatsApp", 401);
+        return { id, scopes: [...token.scopes], clientId: token.clientId };
       });
     },
 
@@ -455,7 +477,8 @@ export async function createAuthManager(config = {}) {
     },
   };
 
-  function issueTokens(clientId, scopes, tokenResource) {
+  function issueTokens(clientId, scopes, tokenResource, principal = "owner") {
+    if (principal !== ownerId && principal !== groupId) throw new OAuthError("invalid_grant", "Reconnect WhatsApp");
     const accessToken = secret();
     const refreshToken = secret();
     const createdAt = now();
@@ -463,6 +486,7 @@ export async function createAuthManager(config = {}) {
       clientId,
       scopes,
       resource: tokenResource,
+      principal,
       createdAt,
       expiresAt: createdAt + 15 * 60_000,
     };
@@ -470,6 +494,7 @@ export async function createAuthManager(config = {}) {
       clientId,
       scopes,
       resource: tokenResource,
+      principal,
       createdAt,
       expiresAt: createdAt + REFRESH_LIFETIME_MS,
     };
