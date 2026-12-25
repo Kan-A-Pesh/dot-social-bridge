@@ -512,6 +512,7 @@ test("get-media requires read scope and returns expiring image plus public attac
   for (const [mediaType, mimetype, fileName] of [
     ["video", "video/mp4", "incoming.mp4"],
     ["document", "application/pdf", "incoming.pdf"],
+    ["audio", "audio/ogg; codecs=opus", "incoming.ogg"],
   ]) {
     bridge.mediaResult = {
       data: mediaType === "video" ? Buffer.from("....ftypisom") : Buffer.from(`${mediaType}-data`),
@@ -526,6 +527,7 @@ test("get-media requires read scope and returns expiring image plus public attac
     const linkedBody = await linked.json();
     assert.deepEqual(linkedBody.result.content.map(({ type }) => type), ["resource_link"]);
     assert.equal(linkedBody.result.structuredContent.fileName, fileName);
+    assert.equal(linkedBody.result.structuredContent.mimetype, mimetype.split(";")[0]);
   }
 
   now += 5 * 60 * 1000 + 1;

@@ -12,6 +12,7 @@ import {
   permissionForMessage,
   persistAccessPolicy
 } from './access-policy.mjs'
+import { voiceSeconds } from './transcribe.mjs'
 
 const STORE_VERSION = 1
 const STATUS_BROADCAST = 'status@broadcast'
@@ -24,6 +25,12 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 const MAX_IMAGE_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000
+const MEDIA_TYPES = ['image', 'video', 'document', 'audio']
+const MAX_VOICE_SECONDS = 10 * 60
+const MAX_VOICE_BYTES = 5 * 1024 * 1024
+const VOICE_LOOKBACK_MS = 5 * 60_000
+const VOICE_WAIT_MS = 5 * 60_000
+const VOICE_UNAVAILABLE = '[Voice message could not be transcribed. Ask the sender to record it again in WhatsApp, keep it under 10 minutes, or write the request.]'
 const OWNER_IDENTITIES_VERSION = 1
 const MAX_OWNER_IDENTITIES = 10
 const MAX_GROUP_CACHE_ENTRIES = 100
@@ -144,6 +151,13 @@ function normalizeIdentityJid(value) {
   return match ? `${match[1]}@${match[2]}` : null
 }
 
+// WhatsApp names one member by a phone number or by a LID, sometimes both.
+function senderIdentities(key) {
+  return [...new Set([key?.participant, key?.participantAlt].map(normalizeIdentityJid).filter(Boolean))]
+}
+
+const storedIdentities = (item) => item._senderIds ?? senderIdentities({ participant: item.senderId })
+
 function extractContextInfo(rawMessage) {
   const message = unwrapMessage(rawMessage)
   return message?.extendedTextMessage?.contextInfo
@@ -227,7 +241,7 @@ function declaredFileLength(value) {
 }
 
 function extractMediaDownload(rawMessage, mediaType) {
-  if (!['image', 'video', 'document'].includes(mediaType)) return null
+  if (!MEDIA_TYPES.includes(mediaType)) return null
   const message = unwrapMessage(rawMessage)
   const media = message?.[`${mediaType}Message`]
   const mediaKey = binaryBase64(media?.mediaKey)
@@ -238,7 +252,8 @@ function extractMediaDownload(rawMessage, mediaType) {
     directPath,
     fileLength: declaredFileLength(media.fileLength),
     fileSha256: binaryBase64(media.fileSha256),
-    fileEncSha256: binaryBase64(media.fileEncSha256)
+    fileEncSha256: binaryBase64(media.fileEncSha256),
+    ...(mediaType === 'audio' ? { seconds: declaredFileLength(media.seconds) } : {})
   }
 }
 
@@ -302,7 +317,8 @@ function extractContent(rawMessage) {
   return {
     text: boundedString(text, 8000, MAX_STORED_TEXT_BYTES),
     mediaType,
-    media
+    media,
+    ptt: message.audioMessage?.ptt === true
   }
 }
 
@@ -315,7 +331,9 @@ function quotedIncomingMessage(source) {
   let message
   if (source.mediaType === 'image') message = { imageMessage: metadata }
   else if (source.mediaType === 'video') message = { videoMessage: metadata }
-  else if (source.mediaType === 'document') {
+  else if (source.mediaType === 'audio') {
+    message = { audioMessage: { ...(typeof media.mimetype === 'string' ? { mimetype: media.mimetype } : {}), ptt: source._ptt === true } }
+  } else if (source.mediaType === 'document') {
     message = {
       documentMessage: {
         ...metadata,
@@ -706,6 +724,7 @@ export class WhatsAppBridge extends EventEmitter {
     socketFactory,
     authStateFactory,
     downloadContentFromMessage,
+    transcriber = null,
     disconnectReason,
     reconnectDelayMs = 1000,
     reconnectMaxDelayMs = 30000
@@ -729,6 +748,10 @@ export class WhatsAppBridge extends EventEmitter {
     this.socketFactory = socketFactory
     this.authStateFactory = authStateFactory
     this.downloadContentFromMessage = downloadContentFromMessage
+    this.transcriber = ownerOnly ? transcriber : null
+    this.incomingQueues = new Map()
+    this.voiceWork = new Map()
+    this.voiceResults = new Map()
     this.disconnectReason = disconnectReason
     this.reconnectDelayMs = reconnectDelayMs
     this.reconnectMaxDelayMs = reconnectMaxDelayMs
@@ -1072,9 +1095,10 @@ export class WhatsAppBridge extends EventEmitter {
     this.botIdentityIds = aliases
   }
 
+  // Returns the addresses of each current member, or false when access is denied.
   async _currentParticipants(message) {
     if (!this._conversationAllows(message, { pendingMention: true })) return false
-    if (!GROUP_JID.test(message.chatId)) return true
+    if (!GROUP_JID.test(message.chatId)) return []
     const socket = this.socket
     if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
     await this._resolveBotMention(message)
@@ -1082,22 +1106,33 @@ export class WhatsAppBridge extends EventEmitter {
     if (!this._conversationAllows(message)) return false
     if (this.family) {
       const membership = await this._familyParticipants({ checkingDelivery: true })
-      return !!membership && this._conversationAllows(message) && membership.members.some(ids => ids.includes(normalizeIdentityJid(message.senderId)))
+      return membership && this._conversationAllows(message)
+        && membership.members.some(ids => ids.includes(normalizeIdentityJid(message.senderId))) ? membership.members : false
     }
     const metadata = await socket.groupMetadata(message.chatId)
     if (socket !== this.socket || this.status !== 'connected') {
       throw new Error('WhatsApp connection changed during membership lookup')
     }
     if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
-    const ids = new Set(metadata.participants.flatMap(p => [p?.id, p?.lid, p?.phoneNumber])
+    const participants = metadata.participants.map(p => [p?.id, p?.lid, p?.phoneNumber]
       .map(normalizeIdentityJid).filter(Boolean))
-    if (!ids.has(normalizeIdentityJid(message.senderId))) return false
+    const ids = new Set(participants.flat())
+    const senderId = normalizeIdentityJid(message.senderId)
+    if (!participants.some(identities => identities.includes(senderId))) return false
     if (![...this.botIdentityIds].some(id => ids.has(id))) {
       const aliases = await this._identityAliases(this.botIdentityIds, { propagateFailure: true })
       if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
       this.botIdentityIds = aliases
     }
-    return this._conversationAllows(message) && [...this.botIdentityIds].some(id => ids.has(id))
+    return this._conversationAllows(message) && [...this.botIdentityIds].some(id => ids.has(id)) ? participants : false
+  }
+
+  // History up to the source: a newer cursor still starts the page at the source.
+  _sourcePage(source, limit, before, cutoff) {
+    const count = parseLimit(limit, 30, 200)
+    const page = this.store.getMessages(source.chatId, Infinity, before, cutoff)
+    const start = Math.max(page.findIndex(message => message.id === source.id), 0)
+    return page.slice(start, start + count)
   }
 
   async _ownerContext(chatId, sourceMessageId, limit, before) {
@@ -1108,11 +1143,7 @@ export class WhatsAppBridge extends EventEmitter {
       || senderRoleForMessage(source, this.ownerIdentities.ownerIds) !== 'owner') {
       throw new Error('Conversation context unavailable')
     }
-    const count = parseLimit(limit, 30, 200)
-    const page = this.store.getMessages(chatId, Infinity, before, cutoff)
-    // A cursor newer than the source still starts the page at the source.
-    const start = Math.max(page.findIndex(message => message.id === source.id), 0)
-    return page.slice(start, start + count).map(message => {
+    return this._sourcePage(source, limit, before, cutoff).map(message => {
       const view = this._messageView(message)
       return { ...view, replyAllowed: view.replyAllowed && message.id === source.id }
     })
@@ -1121,35 +1152,244 @@ export class WhatsAppBridge extends EventEmitter {
   async _conversationContext(chatId, sourceMessageId, limit, before) {
     if (!sourceMessageId || this.ownerIdentities.ownerIds.has(chatId)) throw new Error('Conversation context unavailable')
     const source = this.store.data.messages.find(item => item.chatId === chatId && item.id === sourceMessageId)
-    if (!source || !await this._currentParticipants(source) || !this._conversationAllows(source)
+    const members = source && await this._currentParticipants(source)
+    // One cutoff for both checks, so the source cannot expire between them.
+    const cutoff = Date.now() - this.store.retentionMs
+    if (!members || source.timestamp <= cutoff || !this._conversationAllows(source)
       || this.store.data.idempotency[`dot-auto:${source.id}`]?.status === 'sent') {
       throw new Error('Conversation context unavailable')
     }
-    const count = parseLimit(limit, 30, 200)
-    const messages = before
-      ? this.store.getMessages(chatId, count, before)
-      : [source, ...this.store.getMessages(chatId, count - 1, source.id)]
-    const after = this.family ? Math.max(this._familyRule().after, this.accessPolicy.groupRepliesAfter ?? 0) : 0
-    return messages.filter(message => !this.family || message.timestamp > after).map(message => ({
+    const messages = this._sourcePage(source, limit, before, cutoff)
+    const requested = this._requestedVoice(source)
+    const own = requested && this._sameSender(source, requested, members)
+    // Without a quote, the note stays linked only while it is the requester's own.
+    const voice = own || !source._voiceCandidates ? requested : null
+    // Kept out of the list when older than the page, so its last item stays the cursor.
+    const apart = voice && !messages.some(message => message.id === voice.id)
+    const after = this.family ? this._familyAfter() : 0
+    return messages.filter(message => message.timestamp > after).map(message => ({
       ...this._messageView(message, { groupAllowed: GROUP_JID.test(chatId) }),
+      ...(voice && message.id === source.id ? {
+        voiceMessageId: voice.id,
+        voiceFromRequester: own,
+        ...(apart ? { voiceMessage: { ...this._messageView(voice, { groupAllowed: GROUP_JID.test(chatId) }), replyAllowed: false } } : {})
+      } : {}),
       replyAllowed: message.id === source.id && message.fromMe === false
     }))
   }
 
-  async canDeliver(event) {
-    const source = this.store.data.messages.find(item => item.chatId === event.chatId && item.id === event.id)
-    if (!source || this.store.data.idempotency[`dot-auto:${event.id}`]?.status === 'sent'
-      || source.senderId !== event.senderId || source.timestamp !== Date.parse(event.timestamp)
-      || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled || source.fromMe !== false) return false
-    if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) === 'owner') {
-      return source.timestamp > (this.accessPolicy.privateRepliesAfter ?? 0)
+  _findMessage(chatId, id) {
+    return this.store.data.messages.find((message) => message.chatId === chatId && message.id === id)
+  }
+
+  _usableVoice(message) {
+    return message?.mediaType === 'audio' && message._ptt === true && message.direction === 'incoming'
+      && message.fromMe === false && message.timestamp > Date.now() - this.store.retentionMs
+  }
+
+  // Voice notes leave the server only for an authorized request: the owner's
+  // own private note, the note a group mention quotes, or one of the candidates
+  // below. They are fixed when the request is stored, so messages arriving later
+  // cannot change them.
+  _voiceTarget(source) {
+    if (!this.transcriber) return null
+    const { chatId } = source
+    if (this.ownerIdentities.ownerIds.has(chatId)) return this._usableVoice(source) ? source.id : null
+    if (!GROUP_JID.test(chatId) || source._activation === undefined || !source._replyTo) return null
+    const quoted = this._findMessage(chatId, source._replyTo.id)
+    return this._usableVoice(quoted) ? quoted.id : null
+  }
+
+  // Without a quote, the sender's own latest recent note is part of the context
+  // and Dot decides whether the request is about it. The notes are listed when
+  // the request is stored; their authors are compared only before delivery.
+  _voiceCandidates({ chatId, timestamp, _activation, _replyTo }) {
+    if (!this.transcriber || !GROUP_JID.test(chatId) || _activation === undefined || _replyTo) return []
+    return this.store.data.messages.filter((message) => message.chatId === chatId && this._usableVoice(message)
+      && message.timestamp <= timestamp && message.timestamp >= timestamp - VOICE_LOOKBACK_MS).map(({ id }) => id)
+  }
+
+  // Chosen again on every check until the single transcription attempt, so the
+  // choice always follows the members just read from WhatsApp.
+  _settleVoice({ chatId, id }, members) {
+    return this._queueStoreWrite(() => {
+      const source = this._findMessage(chatId, id)
+      if (!source?._voiceCandidates || source._voice?.attempted) return
+      const voiceId = source._voiceCandidates.find((candidateId) => {
+        const candidate = this._findMessage(chatId, candidateId)
+        return this._usableVoice(candidate) && this._sameSender(source, candidate, members)
+      })
+      if (voiceId === source._voice?.id) return
+      const { _voice, ...next } = source
+      if (voiceId) next._voice = { id: voiceId }
+      return this.store.persist({
+        ...this.store.data,
+        messages: this.store.data.messages.map((message) => message === source ? next : message)
+      })
+    })
+  }
+
+  // Two addresses are one person only if the messages themselves or the current
+  // member list say so. A note linked to another listed member, or carrying
+  // another LID, never matches: a phone number may have changed hands.
+  _sameSender(source, voice, members) {
+    const senderId = normalizeIdentityJid(source.senderId)
+    const sourceIds = storedIdentities(source)
+    const voiceIds = storedIdentities(voice)
+    const [sourceLids, voiceLids] = [sourceIds, voiceIds].map((ids) => ids.filter((id) => id.endsWith('@lid')))
+    if (sourceLids.length && voiceLids.length && !voiceLids.some((id) => sourceLids.includes(id))) return false
+    const linked = (identities) => identities.some((id) => voiceIds.includes(id))
+    // A phone number listed for several members designates nobody without the LID.
+    const listed = members.filter((identities) => identities.includes(senderId))
+    const rows = listed.length > 1 ? listed.filter((identities) => identities.some((id) => sourceLids.includes(id))) : listed
+    if (listed.length > 1 && rows.length !== 1) return false
+    const own = rows[0] ?? []
+    if (members.some((identities) => identities !== own && linked(identities))) return false
+    return linked(own) || linked(sourceIds)
+  }
+
+  _requestedVoice(source) {
+    if (!this.transcriber || !source?._voice) return null
+    const voice = this._findMessage(source.chatId, source._voice.id)
+    // The family group never exposes messages older than its activation.
+    if (this.family && voice?.chatId === this.family.group && voice.timestamp <= this._familyAfter()) return null
+    return this._usableVoice(voice) ? voice : null
+  }
+
+  // The wait is bounded, so a note whose delivery was lost stays answerable.
+  _awaitsTranscription(message) {
+    return !message.transcription && message._voice?.until > Date.now()
+      && this.ownerIdentities.ownerIds.has(message.chatId) && this._requestedVoice(message) !== null
+  }
+
+  // Without a queued delivery nothing will transcribe the note: stop waiting.
+  _releaseVoice({ chatId, id }) {
+    return this._queueStoreWrite(() => this.store.persist({
+      ...this.store.data,
+      messages: this.store.data.messages.map((message) => message.chatId === chatId && message.id === id
+        ? { ...message, _voice: { ...message._voice, until: 0 } }
+        : message)
+    }))
+  }
+
+  _prepareVoice(event, voice, isLive) {
+    const key = mediaDownloadKey(voice.chatId, voice.id)
+    let work = this.voiceWork.get(key)
+    if (!work) {
+      work = this._transcribeVoice(event, voice, key, isLive).finally(() => this.voiceWork.delete(key))
+      this.voiceWork.set(key, work)
     }
-    if (!await this._currentParticipants(source) || !this._conversationAllows(source)) return false
+    return work
+  }
+
+  async _readVoice({ chatId, id }) {
+    const voice = this._findMessage(chatId, id)
+    const descriptor = voice && this.store.getMediaDownload(chatId, id)
+    if (!descriptor || descriptor.seconds > MAX_VOICE_SECONDS || descriptor.fileLength > MAX_VOICE_BYTES) {
+      throw new Error('Voice message cannot be transcribed')
+    }
+    const audio = await this._downloadMedia(voice, descriptor)
+    // The declared duration is sender-controlled, so measure the audio itself.
+    const seconds = audio.length > MAX_VOICE_BYTES ? null : voiceSeconds(audio)
+    if (seconds === null || seconds > MAX_VOICE_SECONDS) throw new Error('Voice message cannot be transcribed')
+    return audio
+  }
+
+  async _transcribeVoice(event, voice, key, isLive) {
+    // A result whose write failed is kept so that a retry never uploads again.
+    if (!this.voiceResults.has(key)) {
+      let audio = null
+      let text = null
+      try {
+        audio = await this._readVoice(voice)
+      } catch (error) {
+        this._logError('Voice download failed', error)
+      }
+      if (audio) {
+        // Access or the subscription may have been revoked during the download.
+        // Another request waiting for the same note then makes its own attempt.
+        let members
+        try {
+          members = await this._deliveryAllowed({ ...event })
+        } catch (error) {
+          throw Object.assign(new Error('Permission check failed', { cause: error }), { code: 'EPERMISSIONCHECK' })
+        }
+        const source = this._findMessage(event.chatId, event.id)
+        if (!members || this._requestedVoice(source)?.id !== voice.id
+          || (source._voiceCandidates && !this._sameSender(source, voice, members))
+          || !isLive()) return
+        if (!this.started) throw new Error('WhatsApp bridge is not started')
+        try {
+          text = boundedString(await this.transcriber(audio), 8000, MAX_STORED_TEXT_BYTES)
+        } catch (error) {
+          this._logError('Voice transcription failed', error)
+        }
+      }
+      // Leave the durable event queued when the service is stopping.
+      if (!this.started) throw new Error('WhatsApp bridge is not started')
+      this.voiceResults.set(key, text)
+    }
+    const text = this.voiceResults.get(key)
+    await this._queueStoreWrite(() => this.store.persist({
+      ...this.store.data,
+      messages: this.store.data.messages.map((message) => {
+        if (message.chatId !== voice.chatId) return message
+        const next = { ...message }
+        if (message.id === event.id) next._voice = { ...message._voice, attempted: true }
+        if (message.id === voice.id) {
+          next.transcription = text ? 'done' : 'failed'
+          if (text) next.text = text
+        }
+        return next
+      })
+    }))
+    this.voiceResults.delete(key)
+  }
+
+  // Returns true, false, or { pending } while a voice note is transcribed. The
+  // caller must then wait outside its own locks and ask again before sending.
+  // isLive tells whether that caller still needs the delivery.
+  async canDeliver(event, isLive = () => true) {
+    const members = await this._deliveryAllowed(event)
+    if (!members) return false
+    await this._settleVoice(event, members)
+    const source = this._findMessage(event.chatId, event.id)
+    // Settling may wait for the disk: access may have been revoked meanwhile.
+    if (!source || !this._replyStillAllowed(source)) return false
+    const voice = this._requestedVoice(source)
+    // One attempt per request: webhook retries reuse its result.
+    if (voice && voice.transcription !== 'done' && !source._voice.attempted) {
+      return { pending: this._prepareVoice(event, voice, isLive) }
+    }
+    if (voice?.id === event.id) {
+      const { text, replyAllowed } = this._messageView(source)
+      Object.assign(event, { text, replyAllowed })
+    }
+    return true
+  }
+
+  // Local policy only, without the group member list read from WhatsApp.
+  _replyStillAllowed(source, options) {
+    if (this.store.data.idempotency[`dot-auto:${source.id}`]?.status === 'sent'
+      || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled || source.fromMe !== false) return false
+    return senderRoleForMessage(source, this.ownerIdentities.ownerIds) === 'owner'
+      ? source.timestamp > (this.accessPolicy.privateRepliesAfter ?? 0)
+      : this._conversationAllows(source, options)
+  }
+
+  // Returns the current group members, empty for a private chat, or false.
+  async _deliveryAllowed(event) {
+    const source = this.store.data.messages.find(item => item.chatId === event.chatId && item.id === event.id)
+    if (!source || source.senderId !== event.senderId || source.timestamp !== Date.parse(event.timestamp)
+      || !this._replyStillAllowed(source, { pendingMention: true })) return false
+    if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) === 'owner') return []
+    const members = await this._currentParticipants(source)
+    if (!members || !this._replyStillAllowed(source)) return false
     // A provisional mention becomes a verified request only at the delivery boundary.
     if (GROUP_JID.test(source.chatId)) {
       Object.assign(event, { groupAllowed: true, mentionsBot: true, replyAllowed: true })
     }
-    return true
+    return members
   }
 
   async getMedia({ chatId, messageId } = {}) {
@@ -1170,7 +1410,7 @@ export class WhatsAppBridge extends EventEmitter {
       && item.chatId === chatId
       && item.direction === 'incoming'
       && item.fromMe === false
-      && ['image', 'video', 'document'].includes(item.mediaType)
+      && MEDIA_TYPES.includes(item.mediaType)
     ))
     const descriptor = message && this.store.getMediaDownload(chatId, messageId)
     if (!descriptor) throw new Error('Media is unavailable')
@@ -1178,6 +1418,16 @@ export class WhatsAppBridge extends EventEmitter {
       throw new Error('Media access is not allowed')
     }
 
+    return {
+      data: await this._downloadMedia(message, descriptor),
+      mimetype: message.media?.mimetype ?? null,
+      fileName: message.media?.fileName ?? null,
+      mediaType: message.mediaType
+    }
+  }
+
+  async _downloadMedia(message, descriptor) {
+    if (!this.started || !this.downloadContentFromMessage) throw new Error('WhatsApp bridge is not started')
     const fileLength = declaredFileLength(descriptor.fileLength)
     if (fileLength !== null && fileLength > MAX_MEDIA_BYTES) {
       throw new Error('Media exceeds 20 MiB')
@@ -1248,20 +1498,13 @@ export class WhatsAppBridge extends EventEmitter {
       return Buffer.concat(chunks, length)
     }
 
-    let data
     try {
-      data = await Promise.race([download(), timeout])
+      return await Promise.race([download(), timeout])
     } catch (error) {
       if (error?.message === 'Media exceeds 20 MiB' || error?.message === 'Media download timed out') throw error
       throw new Error('Unable to download media')
     } finally {
       clearTimeout(timer)
-    }
-    return {
-      data,
-      mimetype: message.media?.mimetype ?? null,
-      fileName: message.media?.fileName ?? null,
-      mediaType: message.mediaType
     }
   }
 
@@ -1310,7 +1553,7 @@ export class WhatsAppBridge extends EventEmitter {
           && !view.autoReplySent
           && (
             (typeof view.text === 'string' && view.text.length > 0)
-            || (['image', 'video', 'document'].includes(view.mediaType) && view.media !== null)
+            || (MEDIA_TYPES.includes(view.mediaType) && view.media !== null)
           )
       })
     const accessByChat = new Map()
@@ -1342,6 +1585,10 @@ export class WhatsAppBridge extends EventEmitter {
     return rule
   }
 
+  _familyAfter() {
+    return Math.max(this._familyRule().after, this.accessPolicy.groupRepliesAfter ?? 0)
+  }
+
   async _familyParticipants({ checkingDelivery = false } = {}) {
     const rule = this._familyRule()
     const { group, owner, peer } = this.family
@@ -1360,8 +1607,8 @@ export class WhatsAppBridge extends EventEmitter {
   }
 
   async familyRecent() {
-    const { rule, subject } = await this._familyParticipants()
-    const after = Math.max(rule.after, this.accessPolicy.groupRepliesAfter ?? 0)
+    const { subject } = await this._familyParticipants()
+    const after = this._familyAfter()
     const messages = this.store.getMessages(this.family.group, 20)
       .filter(m => m.timestamp > after)
       .map(({ timestamp, senderId, text, direction }) => ({ timestamp, senderId, text, direction }))
@@ -1719,6 +1966,10 @@ export class WhatsAppBridge extends EventEmitter {
       _mediaDownload,
       _mentionedJids,
       _nonJidMentions,
+      _ptt,
+      _senderIds,
+      _voice,
+      _voiceCandidates,
       _replyTo,
       autoReplySent: ignoredAutoReplySent,
       groupAllowed: ignoredGroupAllowed,
@@ -1741,6 +1992,7 @@ export class WhatsAppBridge extends EventEmitter {
     const permission = permissionForMessage(message, this.accessPolicy, this.ownerIdentities.ownerIds)
     return {
       ...publicMessage,
+      ...(message.transcription === 'failed' ? { text: VOICE_UNAVAILABLE } : {}),
       senderRole,
       permission,
       autoReplySent: autoReply?.status === 'sent' && autoReply.chatId === message.chatId,
@@ -1751,7 +2003,7 @@ export class WhatsAppBridge extends EventEmitter {
       quotedMessageId: _replyTo?.id ?? null,
       replyAllowed: this.ownerOnly && senderRole !== 'owner'
         ? this._conversationAllows(message) && (!isGroup || allowedGroup)
-        : incoming && (isGroup ? allowedGroup && replyAddressed : senderRole === 'owner')
+        : incoming && (isGroup ? allowedGroup && replyAddressed : senderRole === 'owner' && !this._awaitsTranscription(message))
     }
   }
 
@@ -1882,6 +2134,7 @@ export class WhatsAppBridge extends EventEmitter {
       && message.fromMe === false
     ))
     if (!source) throw new Error('dot-auto idempotencyKey does not reference an incoming message in this chat')
+    if (this._awaitsTranscription(source)) throw new Error('dot-auto source is still being transcribed')
     if (this.ownerOnly) await this._resolveBotMention(source)
     this._validateAutomaticReplyPolicy(source, chatId)
     if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId)) {
@@ -2102,6 +2355,7 @@ export class WhatsAppBridge extends EventEmitter {
   async _onMessages(upsert) {
     const socket = this.socket
     if (upsert?.type !== 'notify' || !Array.isArray(upsert.messages)) return
+    const pending = []
     for (const raw of upsert.messages) {
       const chatId = raw?.key?.remoteJid
       if (raw?.key?.fromMe !== false || chatId === STATUS_BROADCAST) continue
@@ -2109,94 +2363,120 @@ export class WhatsAppBridge extends EventEmitter {
       if (typeof raw?.key?.id !== 'string' || raw.key.id.length === 0) continue
       const content = extractContent(raw.message)
       if (!content) continue
-
-      if (this.family && chatId === this.family.owner && content.text?.startsWith('/publier ')) {
-        const match = /^\/publier ([a-f0-9]{16}) ([\s\S]+)$/.exec(content.text)
-        const envelope = raw.message.ephemeralMessage?.message ?? raw.message
-        const plain = envelope.conversation ?? envelope.extendedTextMessage?.text
-        if (match && plain === content.text && !content.mediaType && raw.messageTimestamp) {
-          try {
-            await this.familySend({ action: 'publish', code: match[1], text: match[2],
-              approval: { chatId, senderId: chatId, direction: 'incoming', fromMe: false,
-                timestamp: toTimestampMs(raw.messageTimestamp), text: content.text } })
-          } catch (error) {
-            this._logError('Family approval not confirmed', error)
-          }
-        } else {
-          this._logError('Family approval rejected', new Error('Invalid approval format'))
-        }
-        continue
-      }
-      const isGroup = GROUP_JID.test(chatId)
-      const mentionedJids = isGroup ? extractMentionedJids(raw.message) : []
-      const nonJidMentions = isGroup ? extractNonJidMentions(raw.message) : null
-      const replyTo = isGroup ? extractReplyReference(raw.message) : null
-      const mediaDownload = extractMediaDownload(raw.message, content.mediaType)
-      if (isGroup && !this.ownerOnly) {
-        this._refreshBotIdentitySeeds()
-        this.botIdentityIds = await this._identityAliases(this.botIdentityIds)
-      }
-      let groupAllowed = isGroup && !this.ownerOnly && await this._getGroupAccess(chatId)
-
-      const normalized = {
-        id: raw.key.id,
-        chatId,
-        senderId: GROUP_JID.test(chatId) ? (raw.key.participant ?? null) : chatId,
-        direction: 'incoming',
-        fromMe: false,
-        senderRole: 'untrusted',
-        type: 'notify',
-        pushName: boundedString(raw.pushName, 256, 1024),
-        timestamp: toTimestampMs(raw.messageTimestamp),
-        text: content.text,
-        mediaType: content.mediaType,
-        media: content.media,
-        _mentionedJids: mentionedJids,
-        _nonJidMentions: nonJidMentions,
-        _replyTo: replyTo
-      }
-      if (this.ownerOnly) {
-        const rule = this.accessPolicy.conversations.get(chatId)
-        if (rule && this.accessPolicy.autoReplyEnabled) normalized._activation = rule.after
-        if (!this._conversationAllows(normalized, { pendingMention: true })) delete normalized._activation
-        else if (isGroup) {
-          try {
-            groupAllowed = await this._currentParticipants(normalized)
-            if (!groupAllowed) delete normalized._activation
-          } catch (error) {
-            // The container's durable queue rechecks membership before every webhook
-            // attempt. Keep the candidate on lookup failure, never on a confirmed denial.
-            this._logError('Group membership check deferred to delivery', error)
-          }
-        }
-      }
-      normalized.senderRole = senderRoleForMessage(normalized, this.ownerIdentities.ownerIds)
-      const isNew = await this._queueStoreWrite(() => (
-        this.ownerOnly && this.store.data.messages.some(item => item.chatId === chatId && item.id === normalized.id)
-          ? false
-          : this.store.storeIncoming(normalized, isGroup ? null : normalized.pushName, mediaDownload)
-      ))
-      if (!isNew) continue
-      if (!this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled) continue
-      const replyCutoff = isGroup
-        ? this.accessPolicy.groupRepliesAfter
-        : this.accessPolicy.privateRepliesAfter
-      if (replyCutoff !== null && normalized.timestamp <= replyCutoff) continue
-      const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
-      if (this.ownerOnly && !eventMessage.replyAllowed) {
-        if (isGroup && this._conversationAllows(normalized, { pendingMention: true })) {
-          this.emit('pendingMention', eventMessage)
-        }
-        continue
-      }
-      const key = { ...raw.key }
-      this.emit('message', {
-        ...eventMessage,
-        media: eventMessage.media ? { ...eventMessage.media } : null
-      }, ({ queued }) => {
-        if (queued > 0) this._beginFeedback(socket, key, normalized.timestamp)
-      })
+      pending.push(this._queueIncoming(chatId, () => this._onMessage(raw, chatId, content, socket)))
     }
+    await Promise.all(pending)
+  }
+
+  // Messages of one chat are stored in arrival order, whatever the duration of
+  // their membership lookups. Other chats do not wait.
+  _queueIncoming(chatId, handle) {
+    const operation = (this.incomingQueues.get(chatId) ?? Promise.resolve()).then(handle)
+    const settled = operation.catch(() => {}).then(() => {
+      if (this.incomingQueues.get(chatId) === settled) this.incomingQueues.delete(chatId)
+    })
+    this.incomingQueues.set(chatId, settled)
+    return operation
+  }
+
+  async _onMessage(raw, chatId, content, socket) {
+    if (this.family && chatId === this.family.owner && content.text?.startsWith('/publier ')) {
+      const match = /^\/publier ([a-f0-9]{16}) ([\s\S]+)$/.exec(content.text)
+      const envelope = raw.message.ephemeralMessage?.message ?? raw.message
+      const plain = envelope.conversation ?? envelope.extendedTextMessage?.text
+      if (match && plain === content.text && !content.mediaType && raw.messageTimestamp) {
+        try {
+          await this.familySend({ action: 'publish', code: match[1], text: match[2],
+            approval: { chatId, senderId: chatId, direction: 'incoming', fromMe: false,
+              timestamp: toTimestampMs(raw.messageTimestamp), text: content.text } })
+        } catch (error) {
+          this._logError('Family approval not confirmed', error)
+        }
+      } else {
+        this._logError('Family approval rejected', new Error('Invalid approval format'))
+      }
+      return
+    }
+    const isGroup = GROUP_JID.test(chatId)
+    const mentionedJids = isGroup ? extractMentionedJids(raw.message) : []
+    const nonJidMentions = isGroup ? extractNonJidMentions(raw.message) : null
+    const replyTo = isGroup ? extractReplyReference(raw.message) : null
+    const mediaDownload = extractMediaDownload(raw.message, content.mediaType)
+    if (isGroup && !this.ownerOnly) {
+      this._refreshBotIdentitySeeds()
+      this.botIdentityIds = await this._identityAliases(this.botIdentityIds)
+    }
+    let groupAllowed = isGroup && !this.ownerOnly && await this._getGroupAccess(chatId)
+
+    const normalized = {
+      id: raw.key.id,
+      chatId,
+      senderId: GROUP_JID.test(chatId) ? (raw.key.participant ?? null) : chatId,
+      direction: 'incoming',
+      fromMe: false,
+      senderRole: 'untrusted',
+      type: 'notify',
+      pushName: boundedString(raw.pushName, 256, 1024),
+      timestamp: toTimestampMs(raw.messageTimestamp),
+      text: content.text,
+      mediaType: content.mediaType,
+      media: content.media,
+      _mentionedJids: mentionedJids,
+      _nonJidMentions: nonJidMentions,
+      _replyTo: replyTo,
+      ...(isGroup ? { _senderIds: senderIdentities(raw.key) } : {}),
+      ...(content.ptt ? { _ptt: true } : {})
+    }
+    if (this.ownerOnly) {
+      const rule = this.accessPolicy.conversations.get(chatId)
+      if (rule && this.accessPolicy.autoReplyEnabled) normalized._activation = rule.after
+      if (!this._conversationAllows(normalized, { pendingMention: true })) delete normalized._activation
+      else if (isGroup) {
+        try {
+          groupAllowed = Boolean(await this._currentParticipants(normalized))
+          if (!groupAllowed) delete normalized._activation
+        } catch (error) {
+          // The container's durable queue rechecks membership before every webhook
+          // attempt. Keep the candidate on lookup failure, never on a confirmed denial.
+          this._logError('Group membership check deferred to delivery', error)
+        }
+      }
+    }
+    normalized.senderRole = senderRoleForMessage(normalized, this.ownerIdentities.ownerIds)
+    const isNew = await this._queueStoreWrite(() => {
+      if (this.ownerOnly && this._findMessage(chatId, normalized.id)) return false
+      const voiceId = this._voiceTarget(normalized)
+      const candidates = this._voiceCandidates(normalized)
+      if (voiceId) {
+        normalized._voice = { id: voiceId, ...(voiceId === normalized.id ? { until: Date.now() + VOICE_WAIT_MS } : {}) }
+      } else if (candidates.length > 0) {
+        normalized._voiceCandidates = candidates
+      }
+      return this.store.storeIncoming(normalized, isGroup ? null : normalized.pushName, mediaDownload)
+    })
+    if (!isNew) return
+    if (!this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled) return
+    const replyCutoff = isGroup
+      ? this.accessPolicy.groupRepliesAfter
+      : this.accessPolicy.privateRepliesAfter
+    if (replyCutoff !== null && normalized.timestamp <= replyCutoff) return
+    const { autoReplySent, ...eventMessage } = this._messageView(normalized, { groupAllowed })
+    if (this.ownerOnly && !eventMessage.replyAllowed && !this._awaitsTranscription(normalized)) {
+      if (isGroup && this._conversationAllows(normalized, { pendingMention: true })) {
+        this.emit('pendingMention', eventMessage)
+      }
+      return
+    }
+    const key = { ...raw.key }
+    this.emit('message', {
+      ...eventMessage,
+      media: eventMessage.media ? { ...eventMessage.media } : null
+    }, ({ queued }) => {
+      if (queued > 0) this._beginFeedback(socket, key, normalized.timestamp)
+      else if (this._awaitsTranscription(normalized)) {
+        this._releaseVoice(normalized).catch((error) => this._logError('Failed to release voice note', error))
+      }
+    })
   }
 
   async _onChats(chats) {

@@ -18,6 +18,17 @@ Dans **Autres contacts privés**, autoriser individuellement un contact après r
 
 Chaque tâche utilise un seul `chatId`. La règle proposée demande le message déclencheur et jusqu’à 19 messages antérieurs, puis peut remonter par pages avec `before` et le même `sourceMessageId`. L’historique de groupe comporte les messages reçus des observateurs et les réponses envoyées par le connecteur. Les échanges conservés avant activation peuvent servir de contexte mais ne déclenchent aucune réponse rétroactive. Les pièces jointes des nouveaux chats sont décrites par leurs métadonnées et légendes. Leur contenu n’est pas téléchargé par cette règle.
 
+## Vocaux
+
+Si `ASSEMBLYAI_API_KEY` est définie, Dot peut comprendre un vocal du groupe dans deux cas.
+
+- Répondre au vocal en mentionnant Dot, par exemple « @Dot fais-le stp ». Le vocal peut venir d’un autre membre.
+- Envoyer un vocal puis mentionner Dot dans les cinq minutes, même avec d’autres messages entre les deux. Dot reçoit le dernier vocal de la personne qui le mentionne avec le contexte, et juge s’il concerne la demande. Pour viser un vocal précis, y répondre directement.
+
+Dans l’historique, `voiceMessageId` désigne ce vocal. S’il est plus ancien que la page demandée, son contenu est fourni dans `voiceMessage` sur le message déclencheur. Le dernier message de la page reste donc utilisable avec `before`.
+
+La personne qui mentionne Dot doit être autorisée. Dot suit la demande du vocal si elle vient de cette même personne. Le vocal d’un autre membre sert seulement de contexte. Aucun autre vocal du groupe n’est envoyé à AssemblyAI. Informer les membres de ce traitement. Copier à nouveau la règle du groupe dans Dot après l’ajout de la clé.
+
 Le connecteur conserve localement les messages pris en charge, y compris dans les chats désactivés. Il ne synchronise pas tout le passé WhatsApp. La limite par défaut est de sept jours et de 2 000 messages **au total**. Un groupe actif peut donc réduire l’historique disponible ailleurs. Les règles et les profils partagent une limite de 4 096 octets dans le fichier de permissions.
 
 Une tâche par conversation sépare les déclencheurs. Elle ne garantit pas une mémoire IA ou une session OAuth distincte. Le connecteur OAuth du propriétaire conserve ses droits de lecture du privé du propriétaire. Réserver son accès à un opérateur de confiance. Pour les groupes et les autres contacts, éviter toute mémoire personnelle et tout autre outil privé. Si Dot ne permet pas cette séparation et que les données sont sensibles, utiliser un environnement Dot dédié sans ces accès avant d’activer les groupes.
@@ -85,4 +96,5 @@ Le propriétaire peut écrire directement à son bot **/publier CODE Texte exact
 dans les 30 minutes. Seul le texte après le code sera publié en réponse à la
 question, sans relancer automatiquement l’autre Dot. Ignorer la demande pour
 refuser. Vérifier le groupe en cas d’absence de réponse. Le code est à usage
-unique et toute révocation ou pause peut empêcher la publication.
+unique et toute révocation ou pause peut empêcher la publication. La question
+transmise ne contient que le texte de la demande, pas le contenu d’un vocal lié.

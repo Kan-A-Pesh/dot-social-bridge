@@ -171,18 +171,18 @@ test("one total deadline aborts DNS and active transfer work", async () => {
   assert.equal(transferAborted, true);
 });
 
-test("WhatsApp media uses pinned mmg transport and verifies MAC before AES decryption", async () => {
+for (const kind of ["image", "audio"]) test(`WhatsApp ${kind} uses pinned mmg transport and verifies MAC before AES decryption`, async () => {
   const fixture = encryptedFixture();
   const mediaKey = Buffer.alloc(32, 7);
   let keyCalls = 0;
   const stream = await downloadWhatsAppMedia(
     { mediaKey, directPath: "/v/t62.7118-24/example.enc?token=secret" },
-    "image",
+    kind,
     {
-      getMediaKeys: async (receivedKey, kind) => {
+      getMediaKeys: async (receivedKey, receivedKind) => {
         keyCalls += 1;
         assert.equal(receivedKey, mediaKey);
-        assert.equal(kind, "image");
+        assert.equal(receivedKind, kind);
         return fixture.keys;
       },
       dnsLookup: async (hostname) => {

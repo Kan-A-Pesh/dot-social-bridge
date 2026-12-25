@@ -70,6 +70,8 @@ export class EventSubscriptions {
     this.started = false;
     this.stateLoaded = false;
     this.processing = false;
+    // Subscriptions whose next event is still being prepared outside the state lock.
+    this.held = new Set();
     this.timer = null;
     this.persistChain = Promise.resolve();
     this.stateChain = Promise.resolve();
@@ -382,7 +384,7 @@ export class EventSubscriptions {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     const deadlines = [
-      ...this.queue.map((item) => item.nextAttemptAt),
+      ...this.#eligible().map((item) => item.nextAttemptAt),
       ...[...this.subscriptions.values()].map((subscription) => subscription.expiresAt),
       ...(this.persistenceDirty ? [this.now() + Math.max(10, this.retryBaseMs)] : []),
     ];
@@ -417,7 +419,7 @@ export class EventSubscriptions {
     }
     const now = this.now();
     const expired = this.#removeExpired(now);
-    const index = this.queue.findIndex((item) => item.nextAttemptAt <= now);
+    const index = this.queue.indexOf(this.#eligible().find((item) => item.nextAttemptAt <= now));
     if (index === -1) {
       if (expired) await this.#persistDrainState();
       return false;
@@ -441,27 +443,25 @@ export class EventSubscriptions {
       let allowed;
       try {
         allowed = (!this.exactChatOnly || this.#matchesExactChat(subscription, item.event.data))
-          && await this.canDeliver(item.event.data) === true;
+          && await this.canDeliver(item.event.data, () => this.#isLive(item));
       } catch {
-        // A disconnected WhatsApp socket has not attempted webhook delivery.
-        // Persist the deadline across restarts without consuming the webhook budget.
-        if (this.exactChatOnly && isWhatsAppGroupId(item.event.data.chatId)) {
-          const now = this.now();
-          item.checkUntil ??= now + MEMBERSHIP_RETRY_MS;
-          this.health.lastDeliveryError = "permission_check_failed";
-          item.nextAttemptAt = Math.min(item.checkUntil, now + Math.max(10, 5 * this.retryBaseMs));
-        } else {
-          this.#retryDelivery(item, index, "permission_check_failed");
-        }
+        this.#retryPermissionCheck(item, index);
         await this.#persistDrainState();
         return true;
       }
-      if (!allowed) {
+      if (allowed?.pending) {
+        item.blocking = true;
+        this.#hold(item, allowed.pending);
+        await this.#persistDrainState();
+        return true;
+      }
+      if (allowed !== true) {
         this.queue.splice(index, 1);
         await this.#persistDrainState();
         return true;
       }
       delete item.checkUntil;
+      delete item.blocking;
     }
 
     const body = JSON.stringify(item.event);
@@ -487,6 +487,64 @@ export class EventSubscriptions {
     }
     await this.#persistDrainState();
     return true;
+  }
+
+  // An event whose permission check or preparation is unfinished, including its
+  // retries, keeps later events of the same subscription waiting.
+  #eligible() {
+    const blocked = new Set(this.held);
+    return this.queue.filter((item) => {
+      if (blocked.has(item.subscriptionId)) return false;
+      if (item.blocking) blocked.add(item.subscriptionId);
+      return true;
+    });
+  }
+
+  #isLive({ id, subscriptionId }) {
+    const subscription = this.subscriptions.get(subscriptionId);
+    return this.started && subscription?.active === true && subscription.expiresAt > this.now()
+      && this.queue.some((item) => item.id === id);
+  }
+
+  // Slow preparation runs outside the state lock so it never blocks other
+  // chats. canDeliver runs again afterwards.
+  #hold({ id, subscriptionId }, pending) {
+    this.held.add(subscriptionId);
+    void pending
+      .then(() => this.#release(subscriptionId, id), (error) => this.#release(subscriptionId, id, error ?? new Error()))
+      .catch((error) => this.logger.error?.({ errorName: error?.name }, "MCP Events queue processing failed"));
+  }
+
+  async #release(subscriptionId, id, error) {
+    try {
+      await this.#serializeState(async () => {
+        this.held.delete(subscriptionId);
+        const index = this.started ? this.queue.findIndex((item) => item.id === id) : -1;
+        if (index === -1) return;
+        const item = this.queue[index];
+        // The deadline spans every check until one preparation completes.
+        if (!error) delete item.checkUntil;
+        else if (error.code === "EPERMISSIONCHECK") this.#retryPermissionCheck(item, index);
+        else this.#retryDelivery(item, index, "preparation_failed");
+        await this.#persistDrainState();
+      });
+    } finally {
+      this.#schedule();
+    }
+  }
+
+  // A disconnected WhatsApp socket has not attempted webhook delivery.
+  // Persist the deadline across restarts without consuming the webhook budget.
+  #retryPermissionCheck(item, index) {
+    if (!this.exactChatOnly || !isWhatsAppGroupId(item.event.data.chatId)) {
+      this.#retryDelivery(item, index, "permission_check_failed");
+      return;
+    }
+    const now = this.now();
+    item.checkUntil ??= now + MEMBERSHIP_RETRY_MS;
+    item.blocking = true;
+    this.health.lastDeliveryError = "permission_check_failed";
+    item.nextAttemptAt = Math.min(item.checkUntil, now + Math.max(10, 5 * this.retryBaseMs));
   }
 
   #retryDelivery(item, index, reason) {
@@ -1016,6 +1074,7 @@ function normalizeStoredDelivery(value, adapter) {
         cursor: null,
       },
       ...(Number.isFinite(value.checkUntil) ? { checkUntil: value.checkUntil } : {}),
+      ...(value.blocking === true ? { blocking: true } : {}),
       attempts: value.attempts,
       nextAttemptAt: value.nextAttemptAt,
     };
