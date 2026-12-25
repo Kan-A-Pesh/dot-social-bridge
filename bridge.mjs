@@ -667,8 +667,7 @@ class BoundedJsonStore {
       .map((chat) => ({ ...chat }))
   }
 
-  getMessages(chatId, limit, before) {
-    const cutoff = Date.now() - this.retentionMs
+  getMessages(chatId, limit, before, cutoff = Date.now() - this.retentionMs) {
     let messages = this.data.messages.filter((message) => message.chatId === chatId && message.timestamp > cutoff)
     if (before !== undefined && before !== null && before !== '') {
       const index = messages.findIndex((message) => message.id === before)
@@ -1027,6 +1026,8 @@ export class WhatsAppBridge extends EventEmitter {
 
   getMessages({ chatId, limit = 30, before, sourceMessageId } = {}) {
     assertChatId(chatId)
+    if (this.ownerOnly && sourceMessageId !== undefined && this.ownerIdentities.ownerIds.has(chatId)
+      && this._canReadDirect(chatId)) return this._ownerContext(chatId, sourceMessageId, limit, before)
     if (this.ownerOnly && (sourceMessageId !== undefined || !this._canReadDirect(chatId))) {
       return this._conversationContext(chatId, sourceMessageId, limit, before)
     }
@@ -1083,6 +1084,24 @@ export class WhatsAppBridge extends EventEmitter {
       this.botIdentityIds = aliases
     }
     return this._conversationAllows(message) && [...this.botIdentityIds].some(id => ids.has(id))
+  }
+
+  async _ownerContext(chatId, sourceMessageId, limit, before) {
+    // One cutoff for both checks, so the source cannot expire between them.
+    const cutoff = Date.now() - this.store.retentionMs
+    const source = this.store.data.messages.find(item => item.chatId === chatId && item.id === sourceMessageId)
+    if (!source || source.timestamp <= cutoff
+      || senderRoleForMessage(source, this.ownerIdentities.ownerIds) !== 'owner') {
+      throw new Error('Conversation context unavailable')
+    }
+    const count = parseLimit(limit, 30, 200)
+    const page = this.store.getMessages(chatId, Infinity, before, cutoff)
+    // A cursor newer than the source still starts the page at the source.
+    const start = Math.max(page.findIndex(message => message.id === source.id), 0)
+    return page.slice(start, start + count).map(message => {
+      const view = this._messageView(message)
+      return { ...view, replyAllowed: view.replyAllowed && message.id === source.id }
+    })
   }
 
   async _conversationContext(chatId, sourceMessageId, limit, before) {
