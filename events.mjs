@@ -38,6 +38,7 @@ export class EventSubscriptions {
     adapter = null,
     canDeliver = null,
     exactChatOnly = false,
+    allowsChat = null,
   } = {}) {
     if (typeof dataDir !== "string" || dataDir.length === 0) {
       throw new TypeError("dataDir is required");
@@ -56,6 +57,7 @@ export class EventSubscriptions {
     this.retryBaseMs = retryBaseMs;
     this.canDeliver = canDeliver;
     this.exactChatOnly = exactChatOnly;
+    this.allowsChat = allowsChat;
     this.subscriptions = new Map();
     this.queue = [];
     this.seen = new Map();
@@ -159,6 +161,9 @@ export class EventSubscriptions {
     if (this.exactChatOnly && (request.arguments.ownerGroups || request.arguments.chatIds?.length !== 1)) {
       throw invalidParams("Subscribe to one exact WhatsApp chat per rule");
     }
+    if (this.allowsChat && !this.allowsChat(owner, request.arguments.chatIds?.[0])) {
+      throw invalidParams("Chat unavailable on this connection");
+    }
     const id = subscriptionId(owner, request);
     const ttlMs = grantedTtl(params.ttlMs);
     return this.#commit(async (state, markChanged) => {
@@ -195,6 +200,9 @@ export class EventSubscriptions {
   async unsubscribe(params, principal) {
     const owner = validatePrincipal(principal);
     const request = validateSubscriptionParams(params, this.adapter, { requireSecret: false });
+    if (this.allowsChat && !this.allowsChat(owner, request.arguments.chatIds?.[0])) {
+      throw invalidParams("Chat unavailable on this connection");
+    }
     const id = subscriptionId(owner, request);
     await this.#commit((state, markChanged) => {
       const existing = state.subscriptions.get(id);
@@ -210,7 +218,8 @@ export class EventSubscriptions {
 
   #matchesExactChat(subscription, message) {
     const { chatIds, ownerGroups } = subscription.arguments;
-    return !ownerGroups && chatIds?.length === 1 && chatIds[0] === message.chatId;
+    return !ownerGroups && chatIds?.length === 1 && chatIds[0] === message.chatId
+      && (!this.allowsChat || this.allowsChat(subscription.principal, message.chatId));
   }
 
   async publish(normalizedMessage) {
@@ -532,7 +541,10 @@ export class EventSubscriptions {
     }
     this.subscriptions.clear();
     for (const subscription of state.subscriptions) {
-      if (isStoredSubscription(subscription, this.adapter)) this.subscriptions.set(subscription.id, subscription);
+      if (!isStoredSubscription(subscription, this.adapter)) continue;
+      // A subscription of another configuration is dropped for good, not paused.
+      if (this.allowsChat && !this.allowsChat(subscription.principal, subscription.arguments.chatIds?.[0])) continue;
+      this.subscriptions.set(subscription.id, subscription);
     }
     this.queue = [];
     for (const item of state.queue) {
