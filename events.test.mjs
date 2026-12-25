@@ -889,3 +889,218 @@ test("family subscriptions stay retired when their configuration is restored", a
   assert.equal(await restart(null), 0);
   assert.equal(await restart(enabled), 0);
 });
+
+test("slow preparation holds only its own chat and is revalidated before delivery", async t => {
+  const delivered = [];
+  const checks = [];
+  let finish;
+  let ready = false;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const { manager, cleanup } = await fixture({
+    exactChatOnly: true,
+    canDeliver: data => {
+      checks.push(data.id);
+      return data.id === "voice" && !ready ? { pending } : true;
+    },
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
+  });
+  t.after(cleanup);
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_A]), "owner");
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message({ id: "voice" }));
+  await waitUntil(() => checks.length === 1);
+  await manager.publish(message({ id: "same-chat" }));
+  await manager.publish(message({ id: "other-chat", chatId: CHAT_B }));
+  await waitUntil(() => delivered.length === 1);
+  assert.deepEqual(delivered, ["other-chat"]);
+  assert.deepEqual(checks, ["voice", "other-chat"]);
+  ready = true;
+  finish();
+  await waitUntil(() => delivered.length === 3);
+  assert.deepEqual(delivered, ["other-chat", "voice", "same-chat"]);
+  assert.equal(manager.queue.length, 0);
+});
+
+test("unsubscribing or stopping does not wait for slow preparation", async t => {
+  const delivered = [];
+  let now = Date.now();
+  const finish = [];
+  const live = [];
+  const { manager, cleanup } = await fixture({
+    exactChatOnly: true, now: () => now,
+    canDeliver: (_data, isLive) => {
+      live.push(isLive);
+      return { pending: new Promise((resolve) => { finish.push(resolve); }) };
+    },
+    transport: request => {
+      if (JSON.parse(request.body).type !== "verification") delivered.push(request);
+      return echoVerification(request);
+    },
+  });
+  t.after(cleanup);
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_A]), "owner");
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message());
+  await waitUntil(() => finish.length === 1);
+  assert.equal(live[0](), true);
+  await manager.unsubscribe(subscription([CHAT_A]), "owner");
+  assert.equal(live[0](), false);
+  finish[0]();
+  await waitUntil(() => manager.held.size === 0);
+  await manager.publish(message({ id: "stopping", chatId: CHAT_B }));
+  await waitUntil(() => finish.length === 2);
+  assert.equal(live[1](), true);
+  now += 25 * 60 * 60 * 1000;
+  assert.equal(live[1](), false);
+  now -= 25 * 60 * 60 * 1000;
+  await manager.stop();
+  assert.equal(live[1](), false);
+  finish[1]();
+  await waitUntil(() => manager.held.size === 0);
+  assert.deepEqual(delivered, []);
+  assert.deepEqual(manager.queue.map((item) => [item.event.data.id, item.attempts]), [["stopping", 0]]);
+});
+
+test("failed preparation is retried a bounded number of times", async t => {
+  let attempts = 0;
+  const { manager, cleanup } = await fixture({
+    exactChatOnly: true, retryBaseMs: 1,
+    canDeliver: () => ({ pending: Promise.reject(new Error(`failure ${++attempts}`)) }),
+    transport: echoVerification,
+  });
+  t.after(cleanup);
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_A]), "owner");
+  await manager.publish(message());
+  await waitUntil(() => manager.health.failedDeliveries === 1);
+  assert.equal(attempts, 5);
+  assert.equal(manager.queue.length, 0);
+  assert.equal(manager.health.lastDeliveryError, "preparation_failed");
+});
+
+test("a preparation retry keeps later events of the chat waiting, across a restart", async t => {
+  const delivered = [];
+  let now = Date.now();
+  let failing = true;
+  const options = {
+    exactChatOnly: true, now: () => now,
+    canDeliver: data => data.id === "voice" && failing ? { pending: Promise.reject(new Error("disk full")) } : true,
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
+  };
+  const { manager, dataDir, cleanup } = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await cleanup();
+  });
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_A]), "owner");
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message({ id: "voice" }));
+  await waitUntil(() => manager.queue[0]?.attempts === 1);
+  await manager.publish(message({ id: "later" }));
+  await manager.publish(message({ id: "other-chat", chatId: CHAT_B }));
+  await waitUntil(() => delivered.length === 1);
+  assert.deepEqual(delivered, ["other-chat"]);
+  await manager.stop();
+  failing = false;
+  restored = new EventSubscriptions({ ...options, dataDir, dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }], logger: { error() {} } });
+  await restored.start();
+  await restored.publish(message({ id: "other-chat-2", chatId: CHAT_B }));
+  await waitUntil(() => delivered.length === 2);
+  assert.deepEqual(delivered, ["other-chat", "other-chat-2"]);
+  now += 1_000;
+  await waitUntil(() => delivered.length === 4);
+  assert.deepEqual(delivered.slice(2), ["voice", "later"]);
+});
+
+test("a deferred permission check keeps later events of the chat waiting until it settles or expires", async t => {
+  const group = "120363012345678902@g.us";
+  const delivered = [];
+  let now = Date.now();
+  let offline = true;
+  const { manager, cleanup } = await fixture({
+    exactChatOnly: true, now: () => now,
+    canDeliver: data => {
+      if (offline && data.id.startsWith("voice")) throw new Error("offline");
+      return true;
+    },
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
+  });
+  t.after(cleanup);
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.subscribe(subscription([group]), "owner");
+  await manager.publish(message({ id: "voice", chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  await manager.publish(message({ id: "later", chatId: CHAT_B }));
+  await manager.publish(message({ id: "other-group", chatId: group }));
+  await waitUntil(() => delivered.length === 1);
+  assert.deepEqual(delivered, ["other-group"]);
+  offline = false;
+  now += 5_000;
+  await manager.publish(message({ id: "wake", chatId: group }));
+  await waitUntil(() => delivered.length === 4);
+  assert.deepEqual(delivered.filter(id => ["voice", "later"].includes(id)), ["voice", "later"]);
+
+  offline = true;
+  await manager.publish(message({ id: "voice-lost", chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  await manager.publish(message({ id: "after-lost", chatId: CHAT_B }));
+  now += 301_000;
+  await manager.publish(message({ id: "wake-2", chatId: group }));
+  await waitUntil(() => delivered.includes("after-lost"));
+  assert.ok(!delivered.includes("voice-lost"));
+  assert.equal(manager.health.failedDeliveries, 1);
+});
+
+test("the permission deadline spans preparations and ends with a completed one", async t => {
+  let now = Date.now();
+  let mode = "offline";
+  const delivered = [];
+  const { manager, cleanup } = await fixture({
+    exactChatOnly: true, retryBaseMs: 1, now: () => now,
+    canDeliver: () => {
+      if (mode === "ready") return true;
+      if (mode === "offline") return { pending: Promise.reject(Object.assign(new Error("offline"), { code: "EPERMISSIONCHECK" })) };
+      return { pending: Promise.resolve().then(() => { now += 301_000; mode = "ready"; }) };
+    },
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
+  });
+  t.after(cleanup);
+  await manager.start();
+  await manager.subscribe(subscription([CHAT_B]), "owner");
+  await manager.publish(message({ id: "slow", chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  mode = "slow";
+  now += 10;
+  await waitUntil(() => delivered.length === 1);
+  assert.deepEqual(delivered, ["slow"]);
+
+  mode = "offline";
+  await manager.publish(message({ id: "lost", chatId: CHAT_B }));
+  await waitUntil(() => manager.queue[0]?.checkUntil !== undefined);
+  assert.equal(manager.queue[0].attempts, 0);
+  now += 301_000;
+  await waitUntil(() => manager.queue.length === 0);
+  assert.equal(manager.health.lastDeliveryError, "permission_check_timeout");
+  assert.deepEqual(delivered, ["slow"]);
+});

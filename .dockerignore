@@ -5,3 +5,4 @@
 !console/
 !console/**
 *.test.mjs
+voice-fixture.mjs

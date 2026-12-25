@@ -227,7 +227,7 @@ export async function downloadWhatsAppMedia({ mediaKey, directPath } = {}, kind,
     if (!(mediaKey instanceof Uint8Array) || mediaKey.length !== 32) {
       throw mediaError("WhatsApp media key is invalid", "EINVAL");
     }
-    if (!["image", "video", "document"].includes(kind) || typeof getMediaKeys !== "function") {
+    if (!["image", "video", "document", "audio"].includes(kind) || typeof getMediaKeys !== "function") {
       throw mediaError("WhatsApp media request is invalid", "EINVAL");
     }
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) {

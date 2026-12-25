@@ -8,6 +8,7 @@ import { Readable } from 'node:stream'
 import { test } from 'node:test'
 
 import { WhatsAppBridge } from './bridge.mjs'
+import { voiceNote } from './voice-fixture.mjs'
 
 const silentLogger = {
   calls: [],
@@ -1502,6 +1503,15 @@ test('verifies replies to known bot messages and applies image automatic-reply g
     scope: 'groups',
     after: now - 1000
   })).map((message) => message.id).sort(), ['valid-reply', 'valid-reply-2'])
+
+  await harness.bridge._onMessages({ type: 'notify', messages: [groupBotMessageId, 'unknown-message'].map((stanzaId, index) => ({
+    key: { id: `audio-reply-${index}`, remoteJid: groupId, participant: otherId, fromMe: false },
+    messageTimestamp: now + 20 + index,
+    message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, contextInfo: { stanzaId, participant: botId } } }
+  })) })
+  const [audioReply, ...others] = await harness.bridge.getPendingReplies({ scope: 'groups', after: now + 19 })
+  assert.deepEqual([audioReply.id, audioReply.text, audioReply.mediaType], ['audio-reply-0', null, 'audio'])
+  assert.deepEqual(others, [])
 
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlVQAAAAASUVORK5CYII='
   await harness.bridge.sendImage({
@@ -3439,4 +3449,733 @@ test('a confirmed family denial cannot become an eligible mention when a member 
   members.add(owner)
   assert.equal(events.length, 1)
   await assert.rejects(bridge.familySend({ action: 'family_reply', sourceMessageId: 'absent', text: 'Non', mentionPeer: false }))
+})
+
+async function voiceFixture(t, transcriber) {
+  const fixture = await conversationFixture(t)
+  const { bridge, group, a } = fixture
+  bridge.transcriber = transcriber
+  const audio = voiceNote(5)
+  const files = new Map()
+  bridge.downloadContentFromMessage = async ({ directPath }, kind) => {
+    assert.equal(kind, 'audio')
+    return Readable.from([files.get(directPath) ?? audio])
+  }
+  const receiveVoice = (id, participant = a, remoteJid = group, { data = audio, messageTimestamp = Date.now() + 1000, participantAlt, ...extra } = {}) => {
+    files.set(`/v/t62/${id}`, data)
+    return bridge._onMessages({ type: 'notify', messages: [{
+    key: { remoteJid, participant, participantAlt, id, fromMe: false }, messageTimestamp,
+    message: { audioMessage: {
+      mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 5, fileLength: data.length,
+      mediaKey: Buffer.alloc(32, 7), directPath: `/v/t62/${id}`,
+      fileSha256: createHash('sha256').update(data).digest(), ...extra
+    } }
+    }] })
+  }
+  const deliver = async id => {
+    const source = fixture.events.find(message => message.id === id)
+    const event = { ...source, timestamp: new Date(source.timestamp).toISOString() }
+    const verdict = await bridge.canDeliver(event)
+    if (verdict?.pending) await verdict.pending
+    return { allowed: verdict?.pending ? await bridge.canDeliver(event) : verdict, event }
+  }
+  return { ...fixture, audio, receiveVoice, deliver }
+}
+
+test('owner voice notes become text before delivery and cannot be answered earlier', async t => {
+  const heard = []
+  const { bridge, owner, receiveVoice, deliver, send, sentMessages, audio } = await voiceFixture(t, async data => {
+    heard.push(data)
+    return 'Rappelle-moi le pain'
+  })
+  await receiveVoice('voice', undefined, owner)
+  const [pending] = bridge.getMessages({ chatId: owner })
+  assert.deepEqual([pending.text, pending.mediaType, pending.replyAllowed], [null, 'audio', false])
+  await assert.rejects(send(owner, 'voice'), /still being transcribed/)
+
+  const { allowed, event } = await deliver('voice')
+  assert.equal(allowed, true)
+  assert.deepEqual([event.text, event.replyAllowed], ['Rappelle-moi le pain', true])
+  assert.deepEqual(heard, [audio])
+  const [done] = bridge.getMessages({ chatId: owner })
+  assert.deepEqual([done.text, done.transcription, done.replyAllowed], ['Rappelle-moi le pain', 'done', true])
+  assert.equal((await deliver('voice')).event.text, 'Rappelle-moi le pain')
+  assert.equal(heard.length, 1)
+  assert.deepEqual((await bridge.getMedia({ chatId: owner, messageId: 'voice' })).data, audio)
+  await send(owner, 'voice')
+  assert.equal(sentMessages[0].options.quoted.message.audioMessage.ptt, true)
+})
+
+test('a failed or oversized voice note is still delivered with an explicit notice', async t => {
+  let calls = 0
+  const { bridge, owner, receiveVoice, deliver } = await voiceFixture(t, async () => {
+    calls += 1
+    throw new Error('offline')
+  })
+  await receiveVoice('failed', undefined, owner)
+  await receiveVoice('long', undefined, owner, { seconds: 601 })
+  await receiveVoice('heavy', undefined, owner, { fileLength: 5 * 1024 * 1024 + 1 })
+  for (const id of ['failed', 'long', 'heavy']) {
+    const { allowed, event } = await deliver(id)
+    assert.equal(allowed, true)
+    assert.match(event.text, /could not be transcribed/)
+    assert.equal(event.replyAllowed, true)
+  }
+  assert.equal(calls, 1)
+  assert.equal(bridge.getMessages({ chatId: owner }).every(message => message.transcription === 'failed'), true)
+})
+
+test('pausing or stopping during transcription prevents delivery', async t => {
+  let during = () => {}
+  const { bridge, owner, receiveVoice, deliver } = await voiceFixture(t, async () => {
+    await during()
+    return 'texte'
+  })
+  await receiveVoice('stopped', undefined, owner)
+  await receiveVoice('paused', undefined, owner)
+  during = () => { bridge.started = false }
+  await assert.rejects(deliver('stopped'), /not started/)
+  bridge.started = true
+  assert.equal(bridge.getMessages({ chatId: owner }).find(m => m.id === 'stopped').transcription, undefined)
+  during = () => { bridge.accessPolicy.autoReplyEnabled = false }
+  assert.equal((await deliver('paused')).allowed, false)
+  bridge.accessPolicy.autoReplyEnabled = true
+})
+
+test('a verified group mention transcribes only the voice note it refers to', async t => {
+  let calls = 0
+  const { bridge, group, a, b, observer, mention, configure, receive, receiveVoice, deliver, events } = await voiceFixture(t, async () => `vocal ${++calls}`)
+  await configure(group, 'selected', [a, b])
+  await receiveVoice('voice-a', a)
+  await receiveVoice('voice-observer', observer)
+  assert.deepEqual(events, [])
+
+  await receive('unauthorized', observer, { ...mention, stanzaId: 'voice-a', participant: a })
+  assert.deepEqual(events, [])
+  assert.equal(calls, 0)
+
+  for (let i = 0; i < 4; i += 1) await receive(`chatter-${i}`, observer)
+  await receive('quoted', b, { ...mention, stanzaId: 'voice-a', participant: a })
+  assert.equal((await deliver('quoted')).allowed, true)
+  const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'quoted', limit: 2 })
+  assert.equal(context[0].voiceMessageId, 'voice-a')
+  assert.deepEqual(context.map(message => message.id), ['quoted', 'chatter-3'])
+  const voice = context[0].voiceMessage
+  assert.deepEqual([voice.id, voice.text, voice.senderId, voice.replyAllowed], ['voice-a', 'vocal 1', a, false])
+
+  await receive('no-voice', b, mention)
+  assert.equal((await deliver('no-voice')).allowed, true)
+  assert.equal(calls, 1)
+  assert.equal(bridge.store.data.messages.find(m => m.id === 'voice-observer').transcription, undefined)
+})
+
+test('a mention within five minutes of the same sender voice note uses it without a quote', async t => {
+  let calls = 0
+  const { bridge, group, a, b, mention, configure, receive, receiveVoice, deliver } = await voiceFixture(t, async () => `vocal ${++calls}`)
+  await configure(group, 'all')
+  await receiveVoice('voice', a)
+  await receive('between', b)
+  await receive('do-it', a, mention)
+  assert.equal((await deliver('do-it')).allowed, true)
+  const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'do-it' })
+  assert.equal(context[0].voiceMessageId, 'voice')
+  assert.equal(context.find(message => message.id === 'voice').text, 'vocal 1')
+  await receive('again', a, mention)
+  await deliver('again')
+  assert.equal((await bridge.getMessages({ chatId: group, sourceMessageId: 'again' }))[0].voiceMessageId, 'voice')
+  assert.equal(calls, 1)
+
+  await receiveVoice('old', b)
+  bridge.store.data.messages.find(m => m.id === 'old').timestamp -= 6 * 60_000
+  await receive('too-late', b, mention)
+  await deliver('too-late')
+  assert.equal(calls, 1)
+})
+
+test('without a transcription key voice notes keep their previous behavior', async t => {
+  const { owner, receiveVoice, deliver, bridge } = await voiceFixture(t, null)
+  await receiveVoice('voice', undefined, owner)
+  const { allowed, event } = await deliver('voice')
+  assert.deepEqual([allowed, event.text, event.replyAllowed], [true, null, true])
+  assert.equal(bridge.getMessages({ chatId: owner })[0].transcription, undefined)
+})
+
+test('voice notes are measured locally, never trusted from their metadata', async t => {
+  let calls = 0
+  const { owner, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await receiveVoice('understated', undefined, owner, { data: voiceNote(601) })
+  await receiveVoice('missing', undefined, owner, { data: voiceNote(601), seconds: undefined, fileLength: undefined })
+  await receiveVoice('unknown', undefined, owner, { data: Buffer.from('ID3 not a voice note') })
+  const corrupted = voiceNote(5)
+  corrupted[corrupted.length - 1] ^= 1
+  await receiveVoice('corrupted', undefined, owner, { data: corrupted })
+  await receiveVoice('heavy', undefined, owner, { data: Buffer.alloc(5 * 1024 * 1024 + 1), fileLength: undefined })
+  for (const id of ['understated', 'missing', 'unknown', 'corrupted', 'heavy']) {
+    assert.match((await deliver(id)).event.text, /could not be transcribed/)
+  }
+  assert.equal(calls, 0)
+  await receiveVoice('valid', undefined, owner, { seconds: undefined, data: voiceNote(600) })
+  assert.equal((await deliver('valid')).event.text, 'texte')
+  assert.equal(calls, 1)
+})
+
+test('access revoked during the download prevents the upload', async t => {
+  let calls = 0
+  const { bridge, group, owner, a, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  const download = bridge.downloadContentFromMessage
+  let during
+  bridge.downloadContentFromMessage = async (...args) => {
+    await during()
+    return download(...args)
+  }
+  await configure(group, 'all')
+  await receiveVoice('group-voice', a)
+  await receive('group-request', a, mention)
+  during = () => configure(group, 'off')
+  assert.equal((await deliver('group-request')).allowed, false)
+
+  await receiveVoice('private-voice', undefined, owner)
+  during = () => { bridge.accessPolicy.autoReplyEnabled = false }
+  assert.equal((await deliver('private-voice')).allowed, false)
+  assert.equal(calls, 0)
+})
+
+test('a mention brings the sender latest recent voice note as context, whatever came in between', async t => {
+  let calls = 0
+  const { bridge, group, a, b, bot, members, configure, deliver, receiveVoice } = await voiceFixture(t, async () => `vocal ${++calls}`)
+  await configure(group, 'all')
+  const phone = '33600000001@s.whatsapp.net'
+  const base = Date.now() + 1000
+  const send = (id, offset, message, participant = a, participantAlt) => bridge._onMessages({ type: 'notify', messages: [{
+    key: { remoteJid: group, participant, participantAlt, id, fromMe: false }, messageTimestamp: base + offset, message
+  }] })
+  const ask = quoted => ({ extendedTextMessage: { text: 'fais-le', contextInfo: {
+    mentionedJid: [bot], ...(quoted ? { stanzaId: quoted, participant: a } : {})
+  } } })
+  const request = async (id, offset, { quoted, participant, alt } = {}) => {
+    await send(id, offset, ask(quoted), participant, alt)
+    assert.equal((await deliver(id)).allowed, true)
+    const context = await bridge.getMessages({ chatId: group, sourceMessageId: id })
+    assert.ok(context.every(message => !('_senderIds' in message)))
+    const [{ voiceMessageId, voiceFromRequester }] = context
+    return [voiceMessageId, voiceFromRequester, context.find(message => message.id === voiceMessageId)?.text]
+  }
+
+  await receiveVoice('older', a, group, { messageTimestamp: base })
+  await receiveVoice('latest', a, group, { messageTimestamp: base + 1000 })
+  await receiveVoice('other-member', b, group, { messageTimestamp: base + 2000 })
+  await send('text', 3000, { conversation: 'autre sujet' })
+  await send('location', 4000, { locationMessage: { degreesLatitude: 1, degreesLongitude: 2 } })
+  assert.deepEqual(await request('direct', 5000), ['latest', true, 'vocal 1'])
+
+  // Another address of the same member is still the requester, another member never is.
+  members.delete(a)
+  members.add(phone)
+  assert.deepEqual(await request('alias', 6000, { participant: phone, alt: a }), ['latest', true, 'vocal 1'])
+  assert.deepEqual(await request('unlinked', 7000, { participant: phone }), [undefined, undefined, undefined])
+  assert.deepEqual(await request('quoted-by-other', 8000, { participant: b, quoted: 'latest' }), ['latest', false, 'vocal 1'])
+  assert.equal(calls, 1)
+  for (const id of ['older', 'other-member']) {
+    assert.equal(bridge.store.data.messages.find(message => message.id === id).transcription, undefined, id)
+  }
+})
+
+test('a voice note and a mention under two addresses match only through the current members or the message itself', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  const lidMapping = known => ({ lidMapping: {
+    getLIDForPN: async id => {
+      if (known === 'broken') throw new Error('Alias unavailable')
+      return known && id === phone ? '111111@lid' : null
+    },
+    getPNForLID: async () => null
+  } })
+  const run = async ({ mapping, participants, alt, expected }) => {
+    let calls = 0
+    const { bridge, group, a, b, bot, configure, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+    await configure(group, 'all')
+    bridge.socket.signalRepository = lidMapping(mapping)
+    bridge.socket.groupMetadata = async id => ({ id, participants: [...participants, { id: b }, { id: bot }] })
+    const now = Date.now()
+    await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+    const ask = async (id, contextInfo) => {
+      await bridge._onMessages({ type: 'notify', messages: [{
+        key: { remoteJid: group, participant: phone, participantAlt: alt, id, fromMe: false },
+        messageTimestamp: now + 2000, message: { extendedTextMessage: { text: 'question', contextInfo } }
+      }] })
+      assert.equal((await deliver(id)).allowed, true)
+      const [source] = await bridge.getMessages({ chatId: group, sourceMessageId: id })
+      return [source.voiceMessageId, source.voiceFromRequester]
+    }
+    const mention = { mentionedJid: [bot] }
+    assert.deepEqual(await ask('recent', mention), expected ? ['voice', true] : [undefined, undefined])
+    assert.equal(calls, expected ? 1 : 0)
+    assert.deepEqual(await ask('quoted', { ...mention, stanzaId: 'voice', participant: a }), ['voice', expected])
+  }
+  const a = '111111@lid'
+  // A remembered link is never a proof: it may be outdated.
+  await run({ mapping: true, participants: [{ id: phone }], expected: false })
+  await run({ mapping: true, participants: [{ id: a }, { id: phone }], expected: false })
+  await run({ mapping: false, participants: [{ id: phone }], alt: a, expected: true })
+  await run({ mapping: false, participants: [{ id: a }, { id: phone }], alt: a, expected: false })
+  await run({ mapping: false, participants: [{ id: a, phoneNumber: phone }], expected: true })
+  await run({ mapping: 'broken', participants: [{ id: phone, lid: a }], expected: true })
+  await run({ mapping: false, participants: [{ id: a }, { id: phone }], expected: false })
+  await run({ mapping: 'broken', participants: [{ id: a }, { id: phone }], expected: false })
+})
+
+test('a membership lookup failing at receipt settles the voice note at delivery', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  for (const [olderSender, linked, expected] of [[null, true, 'voice'], [phone, true, 'voice'], [null, false, null], [phone, false, 'older']]) {
+    let calls = 0
+    const { bridge, events, group, a, b, bot, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => `vocal ${++calls}`)
+    bridge.on('pendingMention', message => events.push(message))
+    await configure(group, 'all')
+    const now = Date.now()
+    await receiveVoice('older', olderSender ?? a, group, { messageTimestamp: now + 1000 })
+    await receiveVoice('voice', a, group, { messageTimestamp: now + 2000 })
+    await receiveVoice('other-member', b, group, { messageTimestamp: now + 3000 })
+    // An outdated remembered link must not count, even when the members are unknown.
+    bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === phone ? a : null, getPNForLID: async () => null } }
+    bridge.socket.groupMetadata = async () => { throw new Error('Metadata unavailable') }
+    await receive('request', phone, mention, group, now + 5000)
+    await assert.rejects(deliver('request'), /Metadata unavailable/)
+    assert.equal(calls, 0)
+    await receiveVoice('late', a, group, { messageTimestamp: now + 4000 })
+    await bridge.store.load()
+
+    bridge.socket.groupMetadata = async id => ({ id, participants: [
+      ...(linked ? [{ id: a, phoneNumber: phone }] : [{ id: a }, { id: phone }]), { id: b }, { id: bot }
+    ] })
+    // Another write replaces the stored messages while the lookup is pending.
+    const lookup = bridge.socket.groupMetadata
+    bridge.socket.groupMetadata = async id => {
+      await bridge._queueStoreWrite(() => bridge.store.persist({
+        ...bridge.store.data, messages: bridge.store.data.messages.map(message => ({ ...message }))
+      }))
+      return lookup(id)
+    }
+    assert.equal((await deliver('request')).allowed, true)
+    assert.equal((await deliver('request')).allowed, true)
+    const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'request' })
+    assert.deepEqual([context[0].voiceMessageId, context[0].voiceFromRequester], expected ? [expected, true] : [undefined, undefined])
+    assert.ok(context.every(message => !('_voiceCandidates' in message)))
+    assert.equal(calls, expected ? 1 : 0)
+    const transcribed = bridge.store.data.messages.filter(message => message.transcription).map(message => message.id)
+    assert.deepEqual(transcribed, expected ? [expected] : [])
+  }
+})
+
+test('an address given to another member during the download stops the upload', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  let calls = 0
+  const { bridge, group, a, b, bot, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await configure(group, 'all')
+  let own = [{ id: a, phoneNumber: phone }]
+  bridge.socket.groupMetadata = async id => ({ id, participants: [...own, { id: b }, { id: bot }] })
+  const download = bridge.downloadContentFromMessage
+  let downloads = 0
+  bridge.downloadContentFromMessage = async (...args) => {
+    downloads += 1
+    own = [{ id: a }, { id: phone }]
+    return download(...args)
+  }
+  const now = Date.now()
+  await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+  await receive('request', phone, mention, group, now + 2000)
+  assert.equal((await deliver('request')).allowed, true)
+  assert.deepEqual([downloads, calls], [1, 0])
+  const [source] = await bridge.getMessages({ chatId: group, sourceMessageId: 'request' })
+  assert.equal(source.voiceMessageId, undefined)
+})
+
+test('a phone number shared by two members never links their voice notes', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  let calls = 0
+  const { bridge, group, a, b, bot, configure, mention, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await configure(group, 'all')
+  const now = Date.now()
+  const send = (id, participantAlt, offset, message) => bridge._onMessages({ type: 'notify', messages: [{
+    key: { remoteJid: group, participant: phone, participantAlt, id, fromMe: false }, messageTimestamp: now + offset, message
+  }] })
+  await receiveVoice('voice', phone, group, { messageTimestamp: now + 1000, participantAlt: a })
+  for (const [id, alt, participants] of [
+    ['other-lid', b, [{ id: a }, { id: b, phoneNumber: phone }]],
+    ['other-lid-departed', b, [{ id: b, phoneNumber: phone }]],
+    ['no-lid', undefined, [{ id: a }, { id: b, phoneNumber: phone }]]
+  ]) {
+    bridge.socket.groupMetadata = async chatId => ({ id: chatId, participants: [...participants, { id: bot }] })
+    await send(id, alt, 2000, { extendedTextMessage: { text: 'question', contextInfo: mention } })
+    assert.equal((await deliver(id)).allowed, true, id)
+    const [source] = await bridge.getMessages({ chatId: group, sourceMessageId: id })
+    assert.equal(source.voiceMessageId, undefined, id)
+  }
+  assert.equal(calls, 0)
+})
+
+test('a phone number listed for two current members needs the LID to designate its voice note', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  for (const reversed of [false, true]) {
+    let calls = 0
+    const { bridge, group, a, b, bot, configure, mention, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+    await configure(group, 'all')
+    const rows = [{ id: a, phoneNumber: phone }, { id: b, phoneNumber: phone }]
+    bridge.socket.groupMetadata = async id => ({ id, participants: [...(reversed ? rows.toReversed() : rows), { id: bot }] })
+    const now = Date.now()
+    await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+    const ask = async (id, participantAlt, contextInfo = mention) => {
+      await bridge._onMessages({ type: 'notify', messages: [{
+        key: { remoteJid: group, participant: phone, participantAlt, id, fromMe: false },
+        messageTimestamp: now + 2000, message: { extendedTextMessage: { text: 'question', contextInfo } }
+      }] })
+      assert.equal((await deliver(id)).allowed, true)
+      const [source] = await bridge.getMessages({ chatId: group, sourceMessageId: id })
+      return [source.voiceMessageId, source.voiceFromRequester]
+    }
+    assert.deepEqual(await ask('unknown'), [undefined, undefined])
+    assert.deepEqual(await ask('other', b), [undefined, undefined])
+    assert.equal(calls, 0)
+    assert.deepEqual(await ask('quoted', undefined, { ...mention, stanzaId: 'voice', participant: a }), ['voice', false])
+    assert.deepEqual(await ask('known', a), ['voice', true])
+    assert.equal(calls, 1)
+  }
+})
+
+test('an already transcribed voice note is unlinked when its owner changes before the context read', async t => {
+  const phone = '33600000001@s.whatsapp.net'
+  let calls = 0
+  const { bridge, group, a, b, bot, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await configure(group, 'all')
+  let own = [{ id: a, phoneNumber: phone }]
+  bridge.socket.groupMetadata = async id => ({ id, participants: [...own, { id: b }, { id: bot }] })
+  const now = Date.now()
+  await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+  await receive('first', a, mention, group, now + 2000)
+  assert.equal((await deliver('first')).allowed, true)
+  await receive('implicit', phone, mention, group, now + 3000)
+  await receive('quoted', phone, { ...mention, stanzaId: 'voice', participant: a }, group, now + 4000)
+  assert.equal((await deliver('implicit')).allowed, true)
+  assert.equal((await deliver('quoted')).allowed, true)
+  assert.equal(calls, 1)
+  const read = async (id, limit) => (await bridge.getMessages({ chatId: group, sourceMessageId: id, limit }))[0]
+  assert.equal((await read('implicit', 1)).voiceMessage.text, 'texte')
+
+  own = [{ id: a }, { id: phone }]
+  for (const limit of [1, 20]) {
+    const source = await read('implicit', limit)
+    assert.ok(!('voiceMessageId' in source) && !('voiceFromRequester' in source) && !('voiceMessage' in source))
+  }
+  const quoted = await read('quoted', 1)
+  assert.deepEqual([quoted.voiceMessageId, quoted.voiceFromRequester, quoted.voiceMessage.text], ['voice', false, 'texte'])
+})
+
+test('a delayed message cannot change the voice note a request refers to', async t => {
+  const { bridge, group, a, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => 'le bon vocal')
+  await configure(group, 'all')
+  const now = Date.now()
+  await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+  await receive('request', a, mention, group, now + 5000)
+  await receiveVoice('late-voice', a, group, { messageTimestamp: now + 2000 })
+  await receive('late-text', a, {}, group, now + 3000)
+  assert.equal((await deliver('request')).allowed, true)
+  const context = await bridge.getMessages({ chatId: group, sourceMessageId: 'request' })
+  assert.equal(context[0].voiceMessageId, 'voice')
+  assert.ok(context.every(message => !('_voice' in message)))
+  assert.equal(context.find(message => message.id === 'voice').text, 'le bon vocal')
+  assert.equal(context.find(message => message.id === 'late-voice').transcription, undefined)
+})
+
+test('each request gets one transcription attempt and a new request may try again', async t => {
+  let calls = 0
+  const { bridge, group, a, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => {
+    if (++calls === 1) throw new Error('offline')
+    return 'texte'
+  })
+  await configure(group, 'all')
+  await receiveVoice('voice', a)
+  const quote = { ...mention, stanzaId: 'voice', participant: a }
+  await receive('first', a, quote)
+  for (let i = 0; i < 3; i += 1) assert.equal((await deliver('first')).allowed, true)
+  assert.equal(calls, 1)
+  await receive('second', a, quote)
+  await deliver('second')
+  assert.equal(calls, 2)
+  assert.equal(bridge.store.data.messages.find(message => message.id === 'voice').text, 'texte')
+})
+
+test('a transcript is published only once stored, without a second upload', async t => {
+  let calls = 0
+  const { bridge, owner, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await receiveVoice('voice', undefined, owner)
+  const persist = t.mock.method(bridge.store, 'persist', async () => { throw new Error('disk full') })
+  await assert.rejects(deliver('voice'), /disk full/)
+  const [pending] = bridge.getMessages({ chatId: owner })
+  assert.deepEqual([pending.text, pending.transcription, pending.replyAllowed], [null, undefined, false])
+  persist.mock.restore()
+  assert.equal((await deliver('voice')).event.text, 'texte')
+  assert.equal(calls, 1)
+})
+
+test('ordinary audio attachments are never transcribed automatically', async t => {
+  let calls = 0
+  const { bridge, group, owner, a, configure, mention, receive, receiveVoice, deliver, send, sentMessages, audio } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await receiveVoice('attachment', undefined, owner, { ptt: false })
+  const { allowed, event } = await deliver('attachment')
+  assert.deepEqual([allowed, event.text, event.replyAllowed], [true, null, true])
+  assert.deepEqual((await bridge.getMedia({ chatId: owner, messageId: 'attachment' })).data, audio)
+  assert.ok(!('_ptt' in bridge.getMessages({ chatId: owner })[0]))
+  await send(owner, 'attachment')
+  assert.equal(sentMessages[0].options.quoted.message.audioMessage.ptt, false)
+
+  await configure(group, 'all')
+  await receiveVoice('group-attachment', a, group, { ptt: undefined })
+  await receive('quoted', a, { ...mention, stanzaId: 'group-attachment', participant: a })
+  await receiveVoice('group-attachment-2', a, group, { ptt: false })
+  await receive('preceding', a, mention)
+  for (const id of ['quoted', 'preceding']) assert.equal((await deliver(id)).allowed, true)
+  assert.equal(calls, 0)
+})
+
+test('a removed delivery cancels its upload but not one another delivery still needs', async t => {
+  let calls = 0
+  const { bridge, events, owner, receiveVoice } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  const download = bridge.downloadContentFromMessage
+  let release
+  bridge.downloadContentFromMessage = async (...args) => {
+    await new Promise(resolve => { release = resolve })
+    return download(...args)
+  }
+  await receiveVoice('voice', undefined, owner)
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  let live = true
+  const removed = await bridge.canDeliver({ ...event }, () => live)
+  await waitFor(() => release)
+  const kept = await bridge.canDeliver({ ...event }, () => true)
+  live = false
+  release()
+  await Promise.all([removed.pending, kept.pending])
+  assert.equal(calls, 0)
+
+  bridge.downloadContentFromMessage = download
+  const again = await bridge.canDeliver(event, () => true)
+  await again.pending
+  assert.equal(await bridge.canDeliver(event), true)
+  assert.equal(event.text, 'texte')
+  assert.equal(calls, 1)
+})
+
+test('slow membership lookups never let a later voice note replace the requested one', async t => {
+  let calls = 0
+  const { bridge, events, group, owner, a, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await configure(group, 'all')
+  await receiveVoice('voice', a)
+  const lookup = bridge.socket.groupMetadata.bind(bridge.socket)
+  let release
+  bridge.socket.groupMetadata = async id => {
+    bridge.socket.groupMetadata = lookup
+    await new Promise(resolve => { release = resolve })
+    return lookup(id)
+  }
+  const now = Date.now()
+  const first = receive('request', a, mention, group, now + 5000)
+  await waitFor(() => release)
+  const second = receiveVoice('later', a, group, { messageTimestamp: now + 4000 })
+  await receive('private', owner, {}, owner)
+  assert.deepEqual(events.map(message => message.id), ['private'])
+  release()
+  await Promise.all([first, second])
+  assert.deepEqual(events.map(message => message.id), ['private', 'request'])
+  assert.equal((await deliver('request')).allowed, true)
+  assert.equal(calls, 1)
+  assert.equal((await bridge.getMessages({ chatId: group, sourceMessageId: 'request' }))[0].voiceMessageId, 'voice')
+  await waitFor(() => bridge.incomingQueues.size === 0)
+})
+
+test('an owner voice note without a delivery stays readable and answerable', async t => {
+  let calls = 0
+  const { bridge, owner, receiveVoice, send, audio } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  const { connectWhatsAppEvents } = await import('./server.mjs')
+  let queued = 0
+  connectWhatsAppEvents(bridge, { publish: async () => {
+    if (queued === null) throw new Error('disk full')
+    return { queued }
+  } }, silentLogger)
+  const read = id => bridge.getMessages({ chatId: owner }).find(message => message.id === id)
+  await receiveVoice('unqueued', undefined, owner)
+  await waitFor(() => read('unqueued').replyAllowed)
+  assert.deepEqual([read('unqueued').text, read('unqueued').mediaType], [null, 'audio'])
+  assert.deepEqual((await bridge.getMedia({ chatId: owner, messageId: 'unqueued' })).data, audio)
+  await send(owner, 'unqueued')
+
+  queued = 1
+  await receiveVoice('queued', undefined, owner)
+  queued = null
+  await receiveVoice('unpublished', undefined, owner)
+  await new Promise(resolve => setImmediate(resolve))
+  for (const id of ['queued', 'unpublished']) {
+    assert.equal(read(id).replyAllowed, false)
+    await assert.rejects(send(owner, id), /still being transcribed/)
+  }
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 5 * 60_000 + 1)
+  for (const id of ['queued', 'unpublished']) assert.equal(read(id).replyAllowed, true)
+  assert.equal(calls, 0)
+})
+
+test('membership failures before the upload keep the group request within its retry window', async t => {
+  const { EventSubscriptions } = await import('./events.mjs')
+  const { connectWhatsAppEvents } = await import('./server.mjs')
+  let calls = 0
+  const { bridge, group, a, configure, mention, receive, receiveVoice } = await voiceFixture(t, async () => { calls += 1; return 'texte' })
+  await configure(group, 'all')
+  const dir = await mkdtemp(join(tmpdir(), 'dot-voice-retry-'))
+  const deliveries = []
+  const queue = new EventSubscriptions({
+    dataDir: dir, exactChatOnly: true, retryBaseMs: 1, logger: silentLogger,
+    canDeliver: (event, isLive) => bridge.canDeliver(event, isLive),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async request => {
+      const body = JSON.parse(request.body)
+      if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }
+      deliveries.push(body.data.id)
+      return { status: 204, body: '' }
+    }
+  })
+  t.after(async () => {
+    await queue.stop()
+    await rm(dir, { recursive: true, force: true })
+  })
+  await queue.start()
+  await queue.subscribe({
+    name: 'whatsapp.message_received', arguments: { chatIds: [group] },
+    delivery: { mode: 'webhook', url: 'https://hooks.example.test/events', secret: 'whsec_' + Buffer.alloc(32, 251).toString('base64') }
+  }, 'owner')
+  await receiveVoice('voice', a)
+  connectWhatsAppEvents(bridge, queue, silentLogger)
+
+  // The socket drops during each download and is back for the next first check.
+  const lookup = bridge.socket.groupMetadata.bind(bridge.socket)
+  const download = bridge.downloadContentFromMessage
+  let downloads = 0
+  let offline = false
+  bridge.downloadContentFromMessage = async (...args) => {
+    offline = ++downloads <= 7
+    return download(...args)
+  }
+  bridge.socket.groupMetadata = async id => {
+    if (!offline) return lookup(id)
+    offline = false
+    throw new Error('Connection lost')
+  }
+  await receive('request', a, mention)
+  await receive('later', a, mention)
+  await waitFor(() => downloads === 3)
+  assert.equal(queue.queue[0].attempts, 0)
+  assert.ok(Number.isFinite(queue.queue[0].checkUntil))
+  await waitFor(() => deliveries.length === 2)
+  assert.deepEqual(deliveries, ['request', 'later'])
+  assert.equal(downloads, 8)
+  assert.equal(calls, 1)
+  assert.equal(queue.health.failedDeliveries, 0)
+})
+
+test('group history stops at the source even with a newer cursor', async t => {
+  const { bridge, group, a, receive, configure, mention } = await conversationFixture(t)
+  await configure(group, 'selected', [a])
+  const now = Date.now()
+  await receive('first', a, {}, group, now + 1000)
+  await receive('source', a, mention, group, now + 2000)
+  await receive('later', a, {}, group, now + 3000)
+  await receive('latest', a, {}, group, now + 4000)
+  const read = (before, limit) => bridge.getMessages({ chatId: group, sourceMessageId: 'source', before, limit })
+  assert.deepEqual((await read(undefined, 2)).map(m => m.id), ['source', 'first'])
+  assert.deepEqual((await read('latest', 1)).map(m => [m.id, m.replyAllowed]), [['source', true]])
+  assert.deepEqual((await read('source', 1)).map(m => m.id), ['first'])
+})
+
+test('a family mention uses only voice notes sent after the group activation', async t => {
+  let calls = 0
+  const { bridge, group, owner, a, members, mention, configure, receive, receiveVoice, deliver } = await voiceFixture(t, async () => `vocal ${++calls}`)
+  bridge.family = { group, owner, peer: a, version: 'test' }
+  members.add(owner)
+  await configure(group, 'selected', [a])
+
+  await receiveVoice('hidden', a)
+  const { after } = bridge.accessPolicy.conversations.get(group)
+  bridge.store.data.messages.find(m => m.id === 'hidden').timestamp = after
+  await receive('early', a, mention)
+  assert.equal((await deliver('early')).allowed, true)
+  const early = await bridge.getMessages({ chatId: group, sourceMessageId: 'early' })
+  assert.deepEqual([early[0].id, early[0].voiceMessageId], ['early', undefined])
+  assert.ok(!early.some(m => m.id === 'hidden'))
+  assert.equal(calls, 0)
+
+  await receiveVoice('voice', a)
+  await receive('late', a, mention)
+  assert.equal((await deliver('late')).allowed, true)
+  const late = await bridge.getMessages({ chatId: group, sourceMessageId: 'late' })
+  assert.deepEqual([late[0].voiceMessageId, late[0].voiceFromRequester], ['voice', true])
+  assert.equal(late.find(m => m.id === 'voice').text, 'vocal 1')
+  assert.equal(calls, 1)
+})
+
+test('access revoked while the voice choice is being stored prevents delivery', async t => {
+  let calls = 0
+  const { bridge, group, a, configure, mention, receive, receiveVoice, events } = await voiceFixture(t, async () => `vocal ${++calls}`)
+  await configure(group, 'all')
+  const now = Date.now()
+  await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+  await receive('request', a, mention, group, now + 2000)
+  const source = events.find(message => message.id === 'request')
+  const event = { ...source, timestamp: new Date(source.timestamp).toISOString() }
+  const first = await bridge.canDeliver(event)
+  await first.pending
+  assert.equal(await bridge.canDeliver(event), true)
+
+  const policy = bridge.accessPolicy
+  for (const revoke of [
+    () => { bridge.accessPolicy = { ...policy, autoReplyEnabled: false } },
+    () => { bridge.accessPolicy = { ...policy, conversations: new Map() } }
+  ]) {
+    let release
+    const blocked = new Promise(resolve => { release = resolve })
+    let waiting
+    const reached = new Promise(resolve => { waiting = resolve })
+    const settle = bridge._settleVoice
+    bridge._settleVoice = async function (...args) {
+      waiting()
+      await blocked
+      return settle.apply(this, args)
+    }
+    const verdict = bridge.canDeliver({ ...event })
+    await reached
+    revoke()
+    release()
+    assert.equal(await verdict, false)
+    bridge._settleVoice = settle
+    bridge.accessPolicy = policy
+  }
+  assert.equal(await bridge.canDeliver({ ...event }), true)
+  assert.equal(calls, 1)
+})
+
+test('a voice note outside the page stays apart so paging skips nothing', async t => {
+  const { bridge, group, a, configure, mention, receive, receiveVoice, deliver } = await voiceFixture(t, async () => 'le vocal')
+  await configure(group, 'all')
+  const now = Date.now()
+  await receiveVoice('voice', a, group, { messageTimestamp: now + 1000 })
+  await receive('b', a, {}, group, now + 2000)
+  await receive('a', a, {}, group, now + 3000)
+  await receive('request', a, mention, group, now + 4000)
+  assert.equal((await deliver('request')).allowed, true)
+  const read = (limit, before) => bridge.getMessages({ chatId: group, sourceMessageId: 'request', limit, before })
+
+  const first = await read(2)
+  assert.deepEqual(first.map(m => m.id), ['request', 'a'])
+  assert.equal(first[0].voiceMessageId, 'voice')
+  assert.deepEqual([first[0].voiceMessage.id, first[0].voiceMessage.text, first[0].voiceMessage.replyAllowed], ['voice', 'le vocal', false])
+  assert.ok(!Object.keys(first[0].voiceMessage).some(key => key.startsWith('_')))
+  assert.deepEqual((await read(2, first.at(-1).id)).map(m => m.id), ['b', 'voice'])
+  const whole = await read(20)
+  assert.deepEqual(whole.slice(0, 4).map(m => m.id), ['request', 'a', 'b', 'voice'])
+  assert.equal(whole[0].voiceMessage, undefined)
 })
