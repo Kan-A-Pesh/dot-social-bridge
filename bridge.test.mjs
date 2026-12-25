@@ -3062,6 +3062,59 @@ async function conversationFixture(t) {
   return { bridge, events, group, owner, bot, a, b, observer, members, receive, configure, send, sentMessages, mention }
 }
 
+test('owner direct reads accept a verified source message and anchor the history on it', async t => {
+  const { bridge, events, group, owner, a, receive, configure, send, mention } = await conversationFixture(t)
+  await configure(group, 'selected', [a])
+  const now = Date.now()
+  await receive('first', owner, {}, owner, now + 1000)
+  await receive('source', owner, {}, owner, now + 2000)
+  await receive('later', owner, {}, owner, now + 3000)
+  await receive('question', a, mention)
+  assert.deepEqual(events.map(m => m.id), ['first', 'source', 'later', 'question'])
+
+  const context = await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', limit: 20 })
+  assert.deepEqual(context.map(m => m.id), ['source', 'first'])
+  assert.equal(context[0].senderRole, 'owner')
+  assert.equal(context[0].permission.privateDataAllowed, true)
+  assert.deepEqual(context.filter(m => m.replyAllowed).map(m => m.id), ['source'])
+  assert.deepEqual((await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', limit: 1 })).map(m => m.id), ['source'])
+  const older = await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before: 'source' })
+  assert.deepEqual(older.map(m => [m.id, m.replyAllowed]), [['first', false]])
+  // A cursor newer than the source must not bring back messages written after it.
+  for (const before of ['later', String(now + 4000)]) {
+    const page = await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before, limit: 1 })
+    assert.deepEqual(page.map(m => [m.id, m.replyAllowed]), [['source', true]])
+  }
+  await receive('latest', owner, {}, owner, now + 4000)
+  assert.deepEqual((await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before: 'latest' })).map(m => m.id), ['source', 'first'])
+  assert.deepEqual((await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before: String(now + 2000) })).map(m => m.id), ['first'])
+  await assert.rejects(bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before: 'unknown' }), /before must be/)
+
+  // The source may expire while the page is being read: newer messages must stay out.
+  const realNow = Date.now
+  for (const before of [undefined, 'latest']) {
+    let clock = now + 2000 + bridge.store.retentionMs - 1
+    Date.now = () => clock++
+    try {
+      const page = await bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before, limit: 1 })
+      assert.deepEqual(page.map(m => m.id), ['source'])
+      await assert.rejects(bridge.getMessages({ chatId: owner, sourceMessageId: 'source', before }), /Conversation context unavailable/)
+    } finally {
+      Date.now = realNow
+    }
+  }
+
+  // Reads without a source keep returning the latest owner messages.
+  assert.deepEqual((await bridge.getMessages({ chatId: owner })).map(m => m.id), ['latest', 'later', 'source', 'first'])
+
+  const sentId = await send(owner, 'source')
+  assert.ok(sentId)
+  assert.equal((await bridge.getMessages({ chatId: owner, sourceMessageId: 'source' }))[0].autoReplySent, true)
+  for (const sourceMessageId of ['missing', 'question', sentId, '']) {
+    await assert.rejects(bridge.getMessages({ chatId: owner, sourceMessageId }), /Conversation context unavailable/)
+  }
+})
+
 test('selected group members can mention Dot without owner, observers supply context only', async t => {
   const { bridge, events, group, owner, bot, a, b, observer, receive, configure, send, sentMessages, mention } = await conversationFixture(t)
   await assert.rejects(configure(group, 'selected', []))

@@ -81,7 +81,7 @@ const TOOLS = [
         chatId: { type: "string", minLength: 1, maxLength: 256 },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
         before: { type: "string", minLength: 1, maxLength: 256 },
-        sourceMessageId: { type: "string", minLength: 1, maxLength: 256, description: "ID de la demande autorisée dans ce chat pour le contexte de groupe ou de contact." },
+        sourceMessageId: { type: "string", minLength: 1, maxLength: 256, description: "ID du message de l’événement autorisé, dans ce même chat (groupe, contact ou privé du propriétaire)." },
       },
       required: ["chatId"],
       additionalProperties: false,
@@ -404,7 +404,7 @@ const CONTAINER_TOOLS = TOOLS.filter(tool => !["whatsapp_get_pending_replies", "
       return { ...tool, description: "Télécharger une image, une vidéo ou un document du privé du propriétaire uniquement. Le lien expire après cinq minutes." };
     }
     if (tool.name === "whatsapp_get_messages") {
-      return { ...tool, description: "Historique du chat. Pour un groupe ou contact autorisé, fournir sourceMessageId de l’événement et son chatId. Seul le message source peut déclencher une réponse." };
+      return { ...tool, description: "Historique du chat. Pour un groupe ou contact autorisé, fournir sourceMessageId de l’événement et son chatId. Dans le privé du propriétaire, sourceMessageId est facultatif. Seul le message source peut déclencher une réponse." };
     }
     if (tool.name.startsWith("whatsapp_send_")) {
       return { ...tool, description: "Répondre dans le même chat uniquement après vérification de replyAllowed avec la clé dot-auto:<id>. Envoi manuel réservé au privé du propriétaire." };
