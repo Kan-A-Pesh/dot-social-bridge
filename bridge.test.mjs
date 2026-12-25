@@ -3303,3 +3303,140 @@ test('queued mentions resolve bot aliases again after a restart', async t => {
   assert.equal(await bridge.canDeliver(event), true)
   await send(group, 'alias')
 })
+
+async function familyFixture(t) {
+  const ctx = await conversationFixture(t)
+  const { bridge, group, owner, a, members, configure } = ctx
+  bridge.family = { group, owner, peer: a, version: 'test' }
+  members.add(owner)
+  await configure(group, 'selected', [a])
+  return ctx
+}
+
+test('family starts a real mention once, limits history and rechecks membership and revocation', async t => {
+  const { bridge, group, owner, a, receive, sentMessages, members, configure } = await familyFixture(t)
+  await receive('private', owner, {}, owner)
+  await receive('public', a)
+  const args = { action: 'family_send', text: 'Dimanche ?', idempotencyKey: 'request01' }
+  const [first, second] = await Promise.all([bridge.familySend(args), bridge.familySend(args)])
+  assert.deepEqual(first, second)
+  assert.equal(sentMessages.length, 1)
+  assert.equal(sentMessages[0].chatId, group)
+  assert.deepEqual(sentMessages[0].content.mentions, [a])
+  const recent = await bridge.familyRecent()
+  assert.ok(recent.messages.some(m => m.text === 'public'))
+  assert.ok(!recent.messages.some(m => m.text === 'private'))
+  await assert.rejects(bridge.familySend({ ...args, idempotencyKey: 'request02' }), /cooling/)
+  members.delete(owner)
+  await assert.rejects(bridge.familyRecent(), /membership/)
+  members.add(owner)
+  members.delete(a)
+  await assert.rejects(bridge.familySend(args), /membership/)
+  members.add(a)
+  await configure(group, 'off')
+  await assert.rejects(bridge.familyRecent())
+})
+
+test('family group task can follow up on a verified mention or request private approval once', async t => {
+  const { bridge, group, owner, a, receive, sentMessages, mention, observer } = await familyFixture(t)
+  const reply = { action: 'family_reply', text: 'Quelle heure ?', mentionPeer: true, sourceMessageId: 'question' }
+  await receive('question', a, mention)
+  await bridge.familySend(reply)
+  assert.deepEqual(sentMessages[0].content.mentions, [a])
+  await assert.rejects(bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'question' }))
+  await receive('ignored', observer, mention)
+  await assert.rejects(bridge.familySend({ ...reply, sourceMessageId: 'ignored' }))
+  await receive('personal', a, mention)
+  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'personal' })
+  assert.equal(sentMessages[1].chatId, owner)
+  const code = sentMessages[1].content.text.match(/\/publier (\w+)/)[1]
+  const command = '/publier ' + code + ' Dimanche à midi'
+  await receive(command, observer, {}, observer)
+  await receive('/publier 1234567890123456 Non', owner, {}, owner)
+  assert.equal(sentMessages.length, 2)
+  await receive(command, owner, {}, owner)
+  await receive(command, owner, {}, owner)
+  assert.equal(sentMessages.length, 3)
+  assert.equal(sentMessages[2].chatId, group)
+  assert.deepEqual(sentMessages[2].content, { text: 'Dimanche à midi' })
+  assert.equal(sentMessages[2].options.quoted.key.id, 'personal')
+})
+
+test('family reservations survive a restart and an uncertain transport result', async t => {
+  const { bridge, sentMessages } = await familyFixture(t)
+  const args = { action: 'family_send', text: 'Rendez-vous ?', idempotencyKey: 'request03' }
+  bridge.socket.sendMessage = async () => { throw new Error('uncertain') }
+  await assert.rejects(bridge.familySend(args), /uncertain/)
+  await bridge.stop()
+  await bridge.start()
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  await assert.rejects(bridge.familySend(args), /reserved/)
+  assert.equal(sentMessages.length, 0)
+})
+
+test('two family instances can initiate and follow up in either direction without implicit ping-pong', async t => {
+  const left = await familyFixture(t)
+  const right = await familyFixture(t)
+  for (const [ctx, self, peer] of [[left, left.b, left.a], [right, right.a, right.b]]) {
+    ctx.bridge.socket.user = { id: self }
+    ctx.bridge.botIdentityIds = new Set([self])
+    ctx.bridge.family.peer = peer
+    await ctx.configure(ctx.group, 'selected', [peer])
+  }
+  async function relay(from, to, id) {
+    const { content } = from.sentMessages.at(-1)
+    await to.receive(id, from.bridge.socket.user.id, { mentionedJid: content.mentions ?? [] })
+  }
+  await left.bridge.familySend({ action: 'family_send', text: 'Dimanche ?', idempotencyKey: 'outbound1' })
+  await relay(left, right, 'm1')
+  assert.equal(right.events.at(-1).id, 'm1')
+  await right.bridge.familySend({ action: 'family_reply', sourceMessageId: 'm1', text: 'Midi ?', mentionPeer: true })
+  await relay(right, left, 'm2')
+  assert.equal(left.events.at(-1).id, 'm2')
+  await left.bridge.familySend({ action: 'family_reply', sourceMessageId: 'm2', text: 'Oui', mentionPeer: false })
+  await relay(left, right, 'm3')
+  assert.equal(right.events.length, 1)
+  await right.bridge.familySend({ action: 'family_send', text: 'Autre sujet ?', idempotencyKey: 'outbound2' })
+  await relay(right, left, 'm4')
+  assert.equal(left.events.at(-1).id, 'm4')
+})
+
+test('late family questions retain the ticket window through an ephemeral approval and alias reset', async t => {
+  const { bridge, owner, bot, a, receive, sentMessages } = await familyFixture(t)
+  const alias = '7654321@lid'
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === bot ? alias : null } }
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  await receive('late', a, { mentionedJid: [alias] })
+  t.mock.timers.tick(50 * 60_000)
+  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'late' })
+  bridge.botIdentityIds.clear()
+  const code = sentMessages[0].content.text.match(/\/publier (\w+)/)[1]
+  const approve = wrapper => bridge._onMessages({ type: 'notify', messages: [{
+    key: { remoteJid: owner, id: wrapper, fromMe: false }, messageTimestamp: Date.now(),
+    message: { [wrapper]: { message: { conversation: '/publier ' + code + ' Oui' } } }
+  }] })
+  t.mock.timers.tick(15 * 60_000)
+  await approve('editedMessage')
+  await approve('viewOnceMessage')
+  assert.equal(sentMessages.length, 1)
+  await approve('ephemeralMessage')
+  assert.equal(sentMessages[1].content.text, 'Oui')
+  await receive('expired', a, { mentionedJid: [alias] })
+  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'expired' })
+  const expired = sentMessages[2].content.text.match(/\/publier (\w+)/)[1]
+  t.mock.timers.tick(31 * 60_000)
+  await receive('/publier ' + expired + ' Non', owner, {}, owner)
+  assert.equal(sentMessages.length, 3)
+})
+
+test('a confirmed family denial cannot become an eligible mention when a member returns', async t => {
+  const { bridge, owner, a, receive, members, mention, events } = await familyFixture(t)
+  await receive('before', a, mention)
+  members.delete(owner)
+  assert.equal(await bridge.canDeliver({ ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }), false)
+  await receive('absent', a, mention)
+  members.add(owner)
+  assert.equal(events.length, 1)
+  await assert.rejects(bridge.familySend({ action: 'family_reply', sourceMessageId: 'absent', text: 'Non', mentionPeer: false }))
+})

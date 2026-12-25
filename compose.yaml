@@ -7,6 +7,9 @@ services:
       TRUSTED_PROXY: ${TRUSTED_PROXY:-coolify-proxy}
       PUBLIC_URL: ${PUBLIC_URL:?HTTPS origin required}
       OWNER_LID: ${OWNER_LID:-}
+      FAMILY_GROUP_ID: ${FAMILY_GROUP_ID:-}
+      FAMILY_PEER_LID: ${FAMILY_PEER_LID:-}
+      FAMILY_GROUP_TOKEN: ${FAMILY_GROUP_TOKEN:-}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       ADMIN_TOKEN_FILE: ${ADMIN_TOKEN_FILE:-}
     expose:
