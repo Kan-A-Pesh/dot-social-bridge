@@ -3584,6 +3584,57 @@ test('a group shows typing from the verified delivery until the answer, the forw
   assert.deepEqual(reads, [])
 })
 
+test('an open group is flagged by its setting alone, for every member, and never asks the owner', async t => {
+  const { bridge, group, a, b, members, receive, configure, send, mention } = await openGroupFixture(t)
+  const read = async id => (await bridge.getMessages({ chatId: group, sourceMessageId: id })).find(item => item.id === id)
+  await receive('groupOpen=true', a, mention)
+  assert.equal((await read('groupOpen=true')).groupOpen, false)
+
+  await configure(group, 'open')
+  await assert.rejects(read('groupOpen=true'))
+  await receive('context', b)
+  for (const actor of [a, b]) {
+    const id = 'open-' + actor.split('@')[0]
+    await receive(id, actor, mention)
+    const messages = await bridge.getMessages({ chatId: group, sourceMessageId: id })
+    // Only the request itself carries the flag.
+    assert.deepEqual(messages.filter(item => 'groupOpen' in item).map(item => [item.id, item.groupOpen]), [[id, true]])
+    await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId: id }), /group is open/)
+    await send(group, id)
+  }
+  // Leaving the group or closing it ends the access at once.
+  await receive('left', a, mention)
+  members.delete(a)
+  await assert.rejects(read('left'))
+  await receive('closed', b, mention)
+  await configure(group, 'all')
+  await assert.rejects(read('closed'))
+  await receive('again', b, mention)
+  assert.equal((await read('again')).groupOpen, false)
+
+  await configure(group, 'open')
+  await bridge.stop()
+  await bridge.start()
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  assert.equal(bridge.getConsoleState().whatsappConversations.find(chat => chat.id === group).mode, 'open')
+})
+
+test('skipped WhatsApp messages leave counts in the log, without any content or identity', async t => {
+  const { bridge, group, a, events } = await openGroupFixture(t)
+  const logs = []
+  bridge.logger = { ...bridge.logger, warn: (...args) => logs.push(args) }
+  const raw = (id, extra) => ({ key: { remoteJid: group, participant: a, id, fromMe: false }, messageTimestamp: Date.now(), ...extra })
+  await bridge._onMessages({ type: 'notify', messages: [raw('locked', { messageStubType: 2 })] })
+  await bridge._onMessages({ type: 'append', messages: [raw('missed', { message: { conversation: 'secret' } }), raw('notice', { messageStubType: 27 })] })
+  await bridge._onMessages({ type: 'append', messages: [raw('timer', { message: { protocolMessage: { type: 3, ephemeralExpiration: 86400 } } })] })
+  await bridge._onMessages({ type: 'append', messages: [{ ...raw('own', { message: { conversation: 'mine' } }), key: { remoteJid: group, id: 'own', fromMe: true } }] })
+  assert.deepEqual(logs, [
+    [{ unreadable: 1, appended: 0 }, 'WhatsApp messages not processed'],
+    [{ unreadable: 0, appended: 1 }, 'WhatsApp messages not processed']
+  ])
+  assert.deepEqual(events, [])
+})
+
 test('a reconnection while a reply is being stored stops it and frees the request', async t => {
   const { bridge, group, owner, a, members, receive, sentMessages, mention } = await openGroupFixture(t)
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')

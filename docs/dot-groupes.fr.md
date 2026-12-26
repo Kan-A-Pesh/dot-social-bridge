@@ -13,6 +13,7 @@ Le réglage se change dans `/admin` sur le domaine HTTPS du connecteur, sous **G
 | Propriétaire seulement (par défaut) | Le propriétaire vérifié |
 | Tous les membres | Toute personne ou tout autre bot présent dans le groupe, futurs membres compris. Aucune liste à tenir |
 | Membres choisis | Uniquement les participants cochés à la main |
+| Ouvert | Toute personne ou tout autre bot présent dans le groupe, avec accès complet : voir ci-dessous |
 | Désactivé | Personne. Dot ne lit plus et n’écrit plus dans ce groupe |
 
 Dot reprend le pseudo affiché pour s’adresser à la personne. Ce pseudo ne donne aucun droit : la présence dans le groupe est vérifiée auprès de WhatsApp avant chaque réponse. Pour **Membres choisis**, les participants proposés viennent des messages conservés, une personne silencieuse peut donc manquer.
@@ -20,6 +21,16 @@ Dot reprend le pseudo affiché pour s’adresser à la personne. Ce pseudo ne do
 Quand une mention autorisée est transmise à Dot, le groupe voit « écrit… » jusqu’à la réponse, deux minutes au plus. Si Dot choisit de se taire, ce statut disparaît au bout de ces deux minutes.
 
 Chaque changement de réglage invalide les demandes encore en attente. Un message déjà transmis ne peut pas être rappelé. Informer les membres que leurs messages peuvent servir de contexte, même sans mention.
+
+## Ouvrir complètement un groupe
+
+Avec **Ouvert**, Dot traite la demande de chaque membre comme celle de son propriétaire. Il peut utiliser sa mémoire, lire les comptes reliés et agir dessus, puis répond directement dans le groupe. `whatsapp_ask_owner` y est refusé.
+
+N’importe quel membre, actuel ou futur, ou un autre bot peut donc obtenir une information privée ou déclencher une action. Un message piégé peut suffire. Choisir ce réglage seulement avec l’accord du propriétaire du Dot.
+
+La mention, la présence dans le groupe, la limite d’envois et les confirmations de ChatGPT restent en place. La consigne exclut les mots de passe, les codes, les réglages d’accès et la modification des tâches de Dot. C’est une consigne, pas un blocage technique.
+
+Le serveur signale ce réglage par `groupOpen=true` sur la demande. Revenir à un autre réglage prend effet tout de suite. Le faire aussi avant de réinstaller une version qui ne connaît pas **Ouvert**, sinon elle bloque toutes les réponses.
 
 ## Une seule tâche pour tous les groupes
 
@@ -36,7 +47,7 @@ Dans son privé ou dans ChatGPT, le propriétaire peut demander à Dot de :
 
 Si le groupe et le message sont clairs, Dot envoie directement. Sinon il demande une précision.
 
-Quand un membre pose une question dont la réponse manque ou dépend du privé, `whatsapp_ask_owner` transmet la question au propriétaire. Il peut écrire à son bot **/publier CODE Texte exact** dans les 30 minutes. Seul le texte après le code est publié, en réponse à la question. Ignorer la demande pour refuser. La question transmise ne contient que le texte de la demande, pas le contenu d’un vocal lié. Le code est à usage unique. Vérifier le groupe si rien n’apparaît.
+Sauf dans un groupe **Ouvert**, où Dot répond directement, quand un membre pose une question dont la réponse manque ou dépend du privé, `whatsapp_ask_owner` transmet la question au propriétaire. Il peut écrire à son bot **/publier CODE Texte exact** dans les 30 minutes. Seul le texte après le code est publié, en réponse à la question. Ignorer la demande pour refuser. La question transmise ne contient que le texte de la demande, pas le contenu d’un vocal lié. Le code est à usage unique. Vérifier le groupe si rien n’apparaît.
 
 ## Deux Dot dans le même groupe
 
