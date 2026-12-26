@@ -3066,7 +3066,7 @@ async function conversationFixture(t) {
   const configure = (chatId, mode, members) => bridge.updateConsoleSettings({
     revision: bridge.getConsoleState().revision, action: 'save-conversation', chatId, mode, members
   })
-  const send = (chatId, id) => bridge.sendText({ chatId, text: 'réponse', idempotencyKey: 'dot-auto:' + id })
+  const send = (chatId, id) => bridge.sendText({ chatId, text: 'réponse ' + id, idempotencyKey: 'dot-auto:' + id })
   for (const actor of [a, b, observer]) await receive('initial-' + actor, actor, mention)
   assert.deepEqual(events, [])
   return { bridge, events, group, owner, bot, a, b, observer, members, receive, configure, send, sentMessages, mention }
@@ -3150,7 +3150,8 @@ test('selected group members can mention Dot without owner, observers supply con
   assert.ok(context.every(m => m.chatId === group && !('_activation' in m)))
   assert.deepEqual(context.filter(m => m.replyAllowed).map(m => m.id), ['question'])
   assert.ok(context.some(m => m.id === 'observer'))
-  assert.deepEqual(bridge.listChats().map(c => c.id), [owner])
+  assert.deepEqual(bridge.listChats().map(c => c.id).sort(), [owner, group, '555555@g.us'].sort())
+  assert.ok(bridge.listChats().every(c => c.id === owner || c.lastMessage === null))
   await assert.rejects(send(group, 'observer'))
   await assert.rejects(send(group, 'all'))
   await assert.rejects(bridge.sendText({ chatId: group, text: 'x', idempotencyKey: 'manual' }))
@@ -3314,112 +3315,227 @@ test('queued mentions resolve bot aliases again after a restart', async t => {
   await send(group, 'alias')
 })
 
-async function familyFixture(t) {
-  const ctx = await conversationFixture(t)
-  const { bridge, group, owner, a, members, configure } = ctx
-  bridge.family = { group, owner, peer: a, version: 'test' }
+test('a new group answers only its owner, by any address, until the setting changes', async t => {
+  const { bridge, events, group, owner, a, members, receive, configure, send, mention } = await conversationFixture(t)
+  const mode = () => bridge.getConsoleState().whatsappConversations.find(chat => chat.id === group).mode
+  assert.equal(mode(), 'owner')
+  await receive('absent', owner, mention)
   members.add(owner)
-  await configure(group, 'selected', [a])
-  return ctx
-}
+  await receive('stranger', a, mention)
+  await receive('plain', owner)
+  await receive('everyone', owner, { ...mention, nonJidMentions: 1 })
+  await receive('first', owner, mention)
+  // WhatsApp may name the owner by phone number and send the LID beside it.
+  members.add('33600000001@s.whatsapp.net')
+  await bridge._onMessages({ type: 'notify', messages: [{
+    key: { remoteJid: group, participant: '33600000001@s.whatsapp.net', participantAlt: owner, id: 'by-phone', fromMe: false },
+    messageTimestamp: Date.now() + 1000, message: { extendedTextMessage: { text: 'by-phone', contextInfo: mention } }
+  }] })
+  assert.deepEqual(events.map(m => m.id), ['first', 'by-phone'])
+  assert.equal(events[0].senderRole, 'untrusted')
+  assert.equal(events[0].pushName, 'Même nom')
+  assert.equal(events[0].permission.privateDataAllowed, false)
+  await send(group, 'first')
+  await assert.rejects(send(group, 'stranger'))
 
-test('family starts a real mention once, limits history and rechecks membership and revocation', async t => {
-  const { bridge, group, owner, a, receive, sentMessages, members, configure } = await familyFixture(t)
-  await receive('private', owner, {}, owner)
-  await receive('public', a)
-  const args = { action: 'family_send', text: 'Dimanche ?', idempotencyKey: 'request01' }
-  const [first, second] = await Promise.all([bridge.familySend(args), bridge.familySend(args)])
-  assert.deepEqual(first, second)
-  assert.equal(sentMessages.length, 1)
-  assert.equal(sentMessages[0].chatId, group)
-  assert.deepEqual(sentMessages[0].content.mentions, [a])
-  const recent = await bridge.familyRecent()
-  assert.ok(recent.messages.some(m => m.text === 'public'))
-  assert.ok(!recent.messages.some(m => m.text === 'private'))
-  await assert.rejects(bridge.familySend({ ...args, idempotencyKey: 'request02' }), /cooling/)
-  members.delete(owner)
-  await assert.rejects(bridge.familyRecent(), /membership/)
-  members.add(owner)
-  members.delete(a)
-  await assert.rejects(bridge.familySend(args), /membership/)
-  members.add(a)
+  await configure(group, 'all')
+  await assert.rejects(send(group, 'by-phone'))
+  await receive('everybody', a, mention)
+  assert.equal(events.at(-1).id, 'everybody')
+  await configure(group, 'owner')
+  await assert.rejects(send(group, 'everybody'))
+  await receive('stranger-again', a, mention)
+  assert.equal(events.at(-1).id, 'everybody')
+
   await configure(group, 'off')
-  await assert.rejects(bridge.familyRecent())
-})
-
-test('family group task can follow up on a verified mention or request private approval once', async t => {
-  const { bridge, group, owner, a, receive, sentMessages, mention, observer } = await familyFixture(t)
-  const reply = { action: 'family_reply', text: 'Quelle heure ?', mentionPeer: true, sourceMessageId: 'question' }
-  await receive('question', a, mention)
-  await bridge.familySend(reply)
-  assert.deepEqual(sentMessages[0].content.mentions, [a])
-  await assert.rejects(bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'question' }))
-  await receive('ignored', observer, mention)
-  await assert.rejects(bridge.familySend({ ...reply, sourceMessageId: 'ignored' }))
-  await receive('personal', a, mention)
-  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'personal' })
-  assert.equal(sentMessages[1].chatId, owner)
-  const code = sentMessages[1].content.text.match(/\/publier (\w+)/)[1]
-  const command = '/publier ' + code + ' Dimanche à midi'
-  await receive(command, observer, {}, observer)
-  await receive('/publier 1234567890123456 Non', owner, {}, owner)
-  assert.equal(sentMessages.length, 2)
-  await receive(command, owner, {}, owner)
-  await receive(command, owner, {}, owner)
-  assert.equal(sentMessages.length, 3)
-  assert.equal(sentMessages[2].chatId, group)
-  assert.deepEqual(sentMessages[2].content, { text: 'Dimanche à midi' })
-  assert.equal(sentMessages[2].options.quoted.key.id, 'personal')
-})
-
-test('family reservations survive a restart and an uncertain transport result', async t => {
-  const { bridge, sentMessages } = await familyFixture(t)
-  const args = { action: 'family_send', text: 'Rendez-vous ?', idempotencyKey: 'request03' }
-  bridge.socket.sendMessage = async () => { throw new Error('uncertain') }
-  await assert.rejects(bridge.familySend(args), /uncertain/)
+  assert.equal(mode(), 'off')
   await bridge.stop()
   await bridge.start()
   bridge.socket.ev.emit('connection.update', { connection: 'open' })
-  await assert.rejects(bridge.familySend(args), /reserved/)
+  assert.equal(mode(), 'off')
+  await receive('after-off', owner, mention)
+  assert.equal(events.at(-1).id, 'everybody')
+  assert.ok(!bridge.listChats().some(chat => chat.id === group))
+  await assert.rejects(bridge.groupRecent({ chatId: group }), /disabled/)
+  await assert.rejects(bridge.groupSend({ chatId: group, text: 'x', idempotencyKey: 'request00' }), /disabled/)
+  await assert.rejects(configure(group, 'owner', [a]))
+})
+
+test('group names appear in the console as soon as WhatsApp reports the group', async t => {
+  const { bridge } = await conversationFixture(t)
+  bridge.socket.ev.emit('groups.upsert', [{ id: '777777@g.us', subject: 'Nouveau' }])
+  bridge.socket.ev.emit('groups.update', [{ id: '777777@g.us', announce: true }, { subject: 'sans id' }])
+  await bridge.storeQueue
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const chat = bridge.getConsoleState().whatsappConversations.find(item => item.id === '777777@g.us')
+  assert.deepEqual([chat.name, chat.mode], ['Nouveau', 'owner'])
+})
+
+async function openGroupFixture(t) {
+  const ctx = await conversationFixture(t)
+  ctx.members.add(ctx.owner)
+  await ctx.configure(ctx.group, 'all')
+  return ctx
+}
+
+test('the owner can read a group and write in it once, with real mentions of current members', async t => {
+  const { bridge, group, owner, bot, a, b, receive, sentMessages, members } = await openGroupFixture(t)
+  await receive('private', owner, {}, owner)
+  await receive('public', a)
+  const args = { chatId: group, text: 'Dimanche ?', mentions: [a], idempotencyKey: 'request01' }
+  const [first, second] = await Promise.all([bridge.groupSend(args), bridge.groupSend(args)])
+  assert.deepEqual(first, second)
+  assert.equal(sentMessages.length, 1)
+  assert.equal(sentMessages[0].chatId, group)
+  assert.deepEqual(sentMessages[0].content, { text: '@111111 Dimanche ?', mentions: [a] })
+
+  const recent = await bridge.groupRecent({ chatId: group, limit: 2 })
+  assert.equal(recent.messages.length, 2)
+  assert.ok(recent.messages.some(m => m.text === 'public' && m.senderId === a && m.name === 'Même nom'))
+  assert.ok(!(await bridge.groupRecent({ chatId: group })).messages.some(m => m.text === 'private'))
+
+  const phone = '33600000002@s.whatsapp.net'
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === phone ? b : null } }
+  await bridge.groupSend({ ...args, text: 'Par numéro', mentions: ['+33 6 00 00 00 02'], idempotencyKey: 'request02' })
+  assert.deepEqual(sentMessages[1].content.mentions, [b])
+  await bridge.groupSend({ ...args, text: 'Sans mention', mentions: [], idempotencyKey: 'request03' })
+  assert.deepEqual(sentMessages[2].content, { text: 'Sans mention' })
+
+  const refuse = (change, reason) => assert.rejects(bridge.groupSend({ ...args, idempotencyKey: 'request04', ...change }), reason)
+  await refuse({ mentions: ['Même nom'] }, /not a current member/)
+  await refuse({ mentions: ['444444@lid'] }, /not a current member/)
+  await refuse({ mentions: [bot] }, /cannot mention itself/)
+  await refuse({ idempotencyKey: 'request01', text: 'Autre' }, /already used/)
+  await refuse({ chatId: owner }, /disabled or unknown/)
+  members.delete(a)
+  await refuse({}, /not a current member/)
+  members.delete(owner)
+  await refuse({ mentions: [] }, /must both be members/)
+  await assert.rejects(bridge.groupRecent({ chatId: group }), /must both be members/)
+  members.add(owner)
+  members.delete(bot)
+  await refuse({ mentions: [] }, /must both be members/)
+  assert.equal(sentMessages.length, 3)
+})
+
+test('a group reply can mention a member, only in the group it answers', async t => {
+  const { bridge, group, owner, a, b, receive, sentMessages, mention } = await openGroupFixture(t)
+  await receive('question', a, mention)
+  await receive('private', owner, {}, owner)
+  const reply = { chatId: group, text: 'Quelle heure ?', mentions: [b], idempotencyKey: 'dot-auto:question' }
+  await assert.rejects(bridge.sendText({ ...reply, mentions: ['444444@lid'] }), /not a current member/)
+  await assert.rejects(bridge.sendText({ ...reply, chatId: owner, idempotencyKey: 'dot-auto:private' }), /only available in a group/)
+  const id = await bridge.sendText(reply)
+  assert.equal(await bridge.sendText(reply), id)
+  await assert.rejects(bridge.sendText({ ...reply, mentions: [] }), /different request/)
+  assert.equal(sentMessages.length, 1)
+  assert.deepEqual(sentMessages[0].content, { text: '@222222 Quelle heure ?', mentions: [b] })
+  assert.equal(sentMessages[0].options.quoted.key.id, 'question')
+})
+
+test('a private question is forwarded once and only the owner publishes the exact answer', async t => {
+  const { bridge, group, owner, a, observer, receive, sentMessages, mention, configure, send } = await openGroupFixture(t)
+  await configure(group, 'selected', [a])
+  await receive('ignored', observer, mention)
+  await receive('plain', a)
+  for (const sourceMessageId of ['ignored', 'plain', 'missing']) {
+    await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId }), /not an authorized mention/)
+  }
+  await receive('personal', a, mention)
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'personal' })
+  await assert.rejects(send(group, 'personal'))
+  assert.equal(sentMessages[0].chatId, owner)
+  const code = sentMessages[0].content.text.match(/\/publier (\w+)/)[1]
+  const command = '/publier ' + code + ' Dimanche à midi'
+  await receive(command, observer, {}, observer)
+  await receive(command, a)
+  await receive('/publier 1234567890123456 Non', owner, {}, owner)
+  assert.equal(sentMessages.length, 1)
+  await receive(command, owner, {}, owner)
+  await receive(command, owner, {}, owner)
+  assert.equal(sentMessages.length, 2)
+  assert.equal(sentMessages[1].chatId, group)
+  assert.deepEqual(sentMessages[1].content, { text: 'Dimanche à midi' })
+  assert.equal(sentMessages[1].options.quoted.key.id, 'personal')
+})
+
+test('group requests survive a restart and an uncertain transport result', async t => {
+  const { bridge, group, a, sentMessages } = await openGroupFixture(t)
+  const args = { chatId: group, text: 'Rendez-vous ?', mentions: [a], idempotencyKey: 'request03' }
+  bridge.socket.sendMessage = async () => { throw new Error('uncertain') }
+  await assert.rejects(bridge.groupSend(args), /uncertain/)
+  await bridge.stop()
+  await bridge.start()
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  await assert.rejects(bridge.groupSend(args), /already used/)
   assert.equal(sentMessages.length, 0)
 })
 
-test('two family instances can initiate and follow up in either direction without implicit ping-pong', async t => {
-  const left = await familyFixture(t)
-  const right = await familyFixture(t)
-  for (const [ctx, self, peer] of [[left, left.b, left.a], [right, right.a, right.b]]) {
+test('each group has its own budget, shared by replies and requests', async t => {
+  const { bridge, group, owner, a, receive, sentMessages, mention, send } = await openGroupFixture(t)
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  let count = 0
+  const write = (text, chatId = group) => bridge.groupSend({ chatId, text, idempotencyKey: `budget-${++count}` })
+  await write('Bonjour')
+  await assert.rejects(write('Bonjour'), /same message/)
+  await write('Bonjour', '555555@g.us')
+  for (let i = 0; i < 4; i++) await write('message ' + i)
+  await receive('question', a, mention)
+  await send(group, 'question')
+  await assert.rejects(write('de trop'), /wait one minute/)
+  await receive('late', a, mention)
+  await assert.rejects(send(group, 'late'), /wait one minute/)
+  await receive('private', owner, {}, owner)
+  await send(owner, 'private')
+  t.mock.timers.tick(61_000)
+  await send(group, 'late')
+  for (let i = 0; i < 23; i++) {
+    t.mock.timers.tick(15_000)
+    await write('suite ' + i)
+  }
+  t.mock.timers.tick(61_000)
+  await assert.rejects(write('une de plus'), /Hourly limit/)
+  t.mock.timers.tick(3600_000)
+  await write('une de plus')
+  assert.equal(sentMessages.filter(m => m.chatId === group).length, 31)
+})
+
+test('two Dots can start and follow up in either direction without implicit ping-pong', async t => {
+  const left = await openGroupFixture(t)
+  const right = await openGroupFixture(t)
+  for (const [ctx, self] of [[left, left.b], [right, right.a]]) {
     ctx.bridge.socket.user = { id: self }
     ctx.bridge.botIdentityIds = new Set([self])
-    ctx.bridge.family.peer = peer
-    await ctx.configure(ctx.group, 'selected', [peer])
   }
   async function relay(from, to, id) {
     const { content } = from.sentMessages.at(-1)
     await to.receive(id, from.bridge.socket.user.id, { mentionedJid: content.mentions ?? [] })
   }
-  await left.bridge.familySend({ action: 'family_send', text: 'Dimanche ?', idempotencyKey: 'outbound1' })
+  const { group, a, b } = left
+  await left.bridge.groupSend({ chatId: group, text: 'Dimanche ?', mentions: [a], idempotencyKey: 'outbound1' })
   await relay(left, right, 'm1')
   assert.equal(right.events.at(-1).id, 'm1')
-  await right.bridge.familySend({ action: 'family_reply', sourceMessageId: 'm1', text: 'Midi ?', mentionPeer: true })
+  await right.bridge.sendText({ chatId: group, idempotencyKey: 'dot-auto:m1', text: 'Midi ?', mentions: [b] })
   await relay(right, left, 'm2')
   assert.equal(left.events.at(-1).id, 'm2')
-  await left.bridge.familySend({ action: 'family_reply', sourceMessageId: 'm2', text: 'Oui', mentionPeer: false })
+  await left.bridge.sendText({ chatId: group, idempotencyKey: 'dot-auto:m2', text: 'Oui' })
   await relay(left, right, 'm3')
   assert.equal(right.events.length, 1)
-  await right.bridge.familySend({ action: 'family_send', text: 'Autre sujet ?', idempotencyKey: 'outbound2' })
+  await right.bridge.groupSend({ chatId: group, text: 'Autre sujet ?', mentions: [b], idempotencyKey: 'outbound2' })
   await relay(right, left, 'm4')
   assert.equal(left.events.at(-1).id, 'm4')
 })
 
-test('late family questions retain the ticket window through an ephemeral approval and alias reset', async t => {
-  const { bridge, owner, bot, a, receive, sentMessages } = await familyFixture(t)
+test('late questions keep the full answer window through an ephemeral approval and alias reset', async t => {
+  const { bridge, group, owner, bot, a, receive, sentMessages } = await openGroupFixture(t)
   const alias = '7654321@lid'
   bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === bot ? alias : null } }
   const start = Date.now()
   t.mock.timers.enable({ apis: ['Date'], now: start })
   await receive('late', a, { mentionedJid: [alias] })
   t.mock.timers.tick(50 * 60_000)
-  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'late' })
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'late' })
   bridge.botIdentityIds.clear()
   const code = sentMessages[0].content.text.match(/\/publier (\w+)/)[1]
   const approve = wrapper => bridge._onMessages({ type: 'notify', messages: [{
@@ -3433,22 +3549,11 @@ test('late family questions retain the ticket window through an ephemeral approv
   await approve('ephemeralMessage')
   assert.equal(sentMessages[1].content.text, 'Oui')
   await receive('expired', a, { mentionedJid: [alias] })
-  await bridge.familySend({ action: 'family_ask_owner', sourceMessageId: 'expired' })
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'expired' })
   const expired = sentMessages[2].content.text.match(/\/publier (\w+)/)[1]
   t.mock.timers.tick(31 * 60_000)
   await receive('/publier ' + expired + ' Non', owner, {}, owner)
   assert.equal(sentMessages.length, 3)
-})
-
-test('a confirmed family denial cannot become an eligible mention when a member returns', async t => {
-  const { bridge, owner, a, receive, members, mention, events } = await familyFixture(t)
-  await receive('before', a, mention)
-  members.delete(owner)
-  assert.equal(await bridge.canDeliver({ ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }), false)
-  await receive('absent', a, mention)
-  members.add(owner)
-  assert.equal(events.length, 1)
-  await assert.rejects(bridge.familySend({ action: 'family_reply', sourceMessageId: 'absent', text: 'Non', mentionPeer: false }))
 })
 
 async function voiceFixture(t, transcriber) {
@@ -4090,32 +4195,6 @@ test('group history stops at the source even with a newer cursor', async t => {
   assert.deepEqual((await read(undefined, 2)).map(m => m.id), ['source', 'first'])
   assert.deepEqual((await read('latest', 1)).map(m => [m.id, m.replyAllowed]), [['source', true]])
   assert.deepEqual((await read('source', 1)).map(m => m.id), ['first'])
-})
-
-test('a family mention uses only voice notes sent after the group activation', async t => {
-  let calls = 0
-  const { bridge, group, owner, a, members, mention, configure, receive, receiveVoice, deliver } = await voiceFixture(t, async () => `vocal ${++calls}`)
-  bridge.family = { group, owner, peer: a, version: 'test' }
-  members.add(owner)
-  await configure(group, 'selected', [a])
-
-  await receiveVoice('hidden', a)
-  const { after } = bridge.accessPolicy.conversations.get(group)
-  bridge.store.data.messages.find(m => m.id === 'hidden').timestamp = after
-  await receive('early', a, mention)
-  assert.equal((await deliver('early')).allowed, true)
-  const early = await bridge.getMessages({ chatId: group, sourceMessageId: 'early' })
-  assert.deepEqual([early[0].id, early[0].voiceMessageId], ['early', undefined])
-  assert.ok(!early.some(m => m.id === 'hidden'))
-  assert.equal(calls, 0)
-
-  await receiveVoice('voice', a)
-  await receive('late', a, mention)
-  assert.equal((await deliver('late')).allowed, true)
-  const late = await bridge.getMessages({ chatId: group, sourceMessageId: 'late' })
-  assert.deepEqual([late[0].voiceMessageId, late[0].voiceFromRequester], ['voice', true])
-  assert.equal(late.find(m => m.id === 'voice').text, 'vocal 1')
-  assert.equal(calls, 1)
 })
 
 test('access revoked while the voice choice is being stored prevents delivery', async t => {

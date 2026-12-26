@@ -55,6 +55,8 @@ When finished, actually list the rules and read back this rule's details. Verify
 
 ## Rule 2: Bot Mention or Trusted Reply in a Group Where the Owner Is Present
 
+For the Docker version (`DOT_CONTAINER=1`), do not use this rule. Copy the single group rule shown in `/admin`, described in [`dot-groupes.fr.md`](dot-groupes.fr.md).
+
 In native Dot, open **Scheduled**, search for `WhatsApp`, open the existing matching task, and choose **Edit task**. Verify it from the visible event and filter; do not assume an exact title or scope, and do not invent a tool if this UI or a readback interface is unavailable.
 
 For this setup request only, save or update the configuration and read it back without reading pending messages, sending a WhatsApp message, or manually running/test-running the action. This setup-only instruction must not be stored in the task's runtime action. Paste only the following runtime content into the persistent action field:

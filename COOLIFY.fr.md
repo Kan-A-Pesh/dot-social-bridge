@@ -1,6 +1,6 @@
 # WhatsApp pour Dot sur Coolify
 
-Par défaut, seul le privé du propriétaire vérifié peut déclencher une réponse. Dans le conteneur, l’administrateur peut aussi [activer les mentions en groupe ou un autre privé](docs/dot-groupes.fr.md). Les envois manuels restent réservés au propriétaire. Sans OWNER_LID, aucun envoi n’est permis.
+Par défaut, seul le propriétaire vérifié peut déclencher une réponse, dans son privé ou en mentionnant le bot dans un groupe. L’administrateur peut aussi [ouvrir un groupe à ses membres, le désactiver ou autoriser un autre privé](docs/dot-groupes.fr.md). Sans OWNER_LID, aucun envoi n’est permis.
 
 ## Vérification avant publication
 
@@ -44,4 +44,4 @@ Pour arrêter le service, le stopper dans Coolify. Pour révoquer les accès, d�
 ## Changement de propriétaire et retour en arrière
 
 - **Changement de propriétaire** — Ne pas vider `OWNER_LID` sur un volume déjà utilisé. Sans propriétaire ni règle active, le mode d’association permet à nouveau au connecteur de lire les privés conservés. Révoquer les anciens accès OAuth et tâches, désactiver les règles puis remplacer directement la valeur par un identifiant vérifié. Pour refaire l’association depuis zéro, utiliser un volume vierge et conserver l’ancien hors ligne.
-- **Retour à la version précédente** — Sauvegarder le volume et désactiver chaque groupe et contact dans l’admin avant de revenir à l’ancienne image. La pause générale ne suffit pas. Vérifier que la clé `conversations` est absente de `access-policy.json`, sinon l’ancienne version refusera de démarrer. Suspendre les tâches Dot correspondantes.
+- **Retour à la version précédente** — Avant toute mise à jour, sauvegarder le volume. Une version antérieure ne comprend pas les réglages de groupe « propriétaire seulement » et « désactivé » et refuse alors toute réponse. Remettre le fichier `access-policy.json` sauvegardé avant la mise à jour, avec le service arrêté. Si l’ancienne version ne connaît aucun réglage par conversation, la clé `conversations` doit en être absente. Suspendre les tâches Dot correspondantes.

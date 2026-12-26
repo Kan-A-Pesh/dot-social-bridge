@@ -38,7 +38,6 @@ export class EventSubscriptions {
     adapter = null,
     canDeliver = null,
     exactChatOnly = false,
-    allowsChat = null,
   } = {}) {
     if (typeof dataDir !== "string" || dataDir.length === 0) {
       throw new TypeError("dataDir is required");
@@ -57,7 +56,6 @@ export class EventSubscriptions {
     this.retryBaseMs = retryBaseMs;
     this.canDeliver = canDeliver;
     this.exactChatOnly = exactChatOnly;
-    this.allowsChat = allowsChat;
     this.subscriptions = new Map();
     this.queue = [];
     this.seen = new Map();
@@ -89,7 +87,7 @@ export class EventSubscriptions {
       events: [
         this.adapter.definition ?? {
           name: this.adapter.name,
-          description: this.exactChatOnly ? "One authorized request in one exact chat. Groups require a direct mention." : "A new incoming WhatsApp text or media message in a selected chat, or a trusted owner group message approved for reply by the bridge.",
+          description: this.exactChatOnly ? "One authorized request in one exact chat, or in any group that is not disabled. Groups require a direct mention." : "A new incoming WhatsApp text or media message in a selected chat, or a trusted owner group message approved for reply by the bridge.",
           delivery: ["webhook"],
           inputSchema: {
             type: "object",
@@ -105,12 +103,14 @@ export class EventSubscriptions {
                   pattern: "^(?:[1-9][0-9]{4,19}@(?:s\\.whatsapp\\.net|lid)|[1-9][0-9]{4,19}(?:-[1-9][0-9]{4,19})?@g\\.us)$",
                 },
               },
-              ...(!this.exactChatOnly && { ownerGroups: {
+              ownerGroups: {
                 type: "boolean",
-                description: "Monitor trusted owner groups only when the bridge marks the message replyAllowed=true.",
-              } }),
+                description: this.exactChatOnly
+                  ? "Monitor direct mentions authorized by the server in every group. Do not combine with chatIds."
+                  : "Monitor trusted owner groups only when the bridge marks the message replyAllowed=true.",
+              },
             },
-            anyOf: this.exactChatOnly ? [{ required: ["chatIds"] }] : [
+            [this.exactChatOnly ? "oneOf" : "anyOf"]: [
               { required: ["chatIds"] },
               { required: ["ownerGroups"], properties: { ownerGroups: { const: true } } },
             ],
@@ -160,11 +160,8 @@ export class EventSubscriptions {
   async subscribe(params, principal) {
     const owner = validatePrincipal(principal);
     const request = validateSubscriptionParams(params, this.adapter);
-    if (this.exactChatOnly && (request.arguments.ownerGroups || request.arguments.chatIds?.length !== 1)) {
-      throw invalidParams("Subscribe to one exact WhatsApp chat per rule");
-    }
-    if (this.allowsChat && !this.allowsChat(owner, request.arguments.chatIds?.[0])) {
-      throw invalidParams("Chat unavailable on this connection");
+    if (this.exactChatOnly && (request.arguments.chatIds?.length ?? 0) !== (request.arguments.ownerGroups ? 0 : 1)) {
+      throw invalidParams("Subscribe to one exact WhatsApp chat, or to all groups with ownerGroups");
     }
     const id = subscriptionId(owner, request);
     const ttlMs = grantedTtl(params.ttlMs);
@@ -202,9 +199,6 @@ export class EventSubscriptions {
   async unsubscribe(params, principal) {
     const owner = validatePrincipal(principal);
     const request = validateSubscriptionParams(params, this.adapter, { requireSecret: false });
-    if (this.allowsChat && !this.allowsChat(owner, request.arguments.chatIds?.[0])) {
-      throw invalidParams("Chat unavailable on this connection");
-    }
     const id = subscriptionId(owner, request);
     await this.#commit((state, markChanged) => {
       const existing = state.subscriptions.get(id);
@@ -218,10 +212,13 @@ export class EventSubscriptions {
     return {};
   }
 
-  #matchesExactChat(subscription, message) {
-    const { chatIds, ownerGroups } = subscription.arguments;
-    return !ownerGroups && chatIds?.length === 1 && chatIds[0] === message.chatId
-      && (!this.allowsChat || this.allowsChat(subscription.principal, message.chatId));
+  // In exact mode the bridge only publishes authorized requests or mentions that
+  // canDeliver verifies before each attempt, so ownerGroups covers any group.
+  #matches(subscription, message) {
+    if (!this.exactChatOnly) return this.adapter.matchesMessage(subscription, message);
+    const { chatIds = [], ownerGroups } = subscription.arguments;
+    if (ownerGroups) return chatIds.length === 0 && isWhatsAppGroupId(message.chatId);
+    return chatIds.length === 1 && chatIds[0] === message.chatId;
   }
 
   async publish(normalizedMessage) {
@@ -252,8 +249,7 @@ export class EventSubscriptions {
       let dropped = 0;
       for (const subscription of state.subscriptions.values()) {
         if (!subscription.active || subscription.expiresAt <= now) continue;
-        if (this.exactChatOnly && !this.#matchesExactChat(subscription, message)) continue;
-        if (!this.adapter.matchesMessage(subscription, message)) continue;
+        if (!this.#matches(subscription, message)) continue;
         if (state.queue.length >= MAX_QUEUE) {
           dropped += 1;
           state.health.lostEvents += 1;
@@ -442,7 +438,7 @@ export class EventSubscriptions {
     if (this.canDeliver) {
       let allowed;
       try {
-        allowed = (!this.exactChatOnly || this.#matchesExactChat(subscription, item.event.data))
+        allowed = (!this.exactChatOnly || this.#matches(subscription, item.event.data))
           && await this.canDeliver(item.event.data, () => this.#isLive(item));
       } catch {
         this.#retryPermissionCheck(item, index);
@@ -600,8 +596,6 @@ export class EventSubscriptions {
     this.subscriptions.clear();
     for (const subscription of state.subscriptions) {
       if (!isStoredSubscription(subscription, this.adapter)) continue;
-      // A subscription of another configuration is dropped for good, not paused.
-      if (this.allowsChat && !this.allowsChat(subscription.principal, subscription.arguments.chatIds?.[0])) continue;
       this.subscriptions.set(subscription.id, subscription);
     }
     this.queue = [];
@@ -610,7 +604,7 @@ export class EventSubscriptions {
       const subscription = this.subscriptions.get(item.subscriptionId);
       if (!subscription) continue;
       const restored = normalizeStoredDelivery(item, this.adapter);
-      if (!restored || !this.adapter.matchesMessage(subscription, restored.event.data)) continue;
+      if (!restored || !this.#matches(subscription, restored.event.data)) continue;
       this.queue.push(restored);
       if (this.queue.length >= MAX_QUEUE) break;
     }

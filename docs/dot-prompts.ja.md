@@ -55,6 +55,8 @@ activatedAtMs：<ACTIVATED_AT_MS>
 
 ## ルール 2：owner が在籍するグループでの Bot mention または信頼できる引用
 
+Docker 版（`DOT_CONTAINER=1`）ではこのルールを使わず、`/admin` に表示されるグループ用ルールをコピーしてください。詳細は [`dot-groupes.fr.md`](dot-groupes.fr.md) を参照してください。
+
 ネイティブ Dot で「スケジュール済み」を開き、`WhatsApp` を検索して、該当する既存タスクを開き、「タスクを編集」を選択します。画面に表示された event と filter で対象を確認してください。固定のタスク名や同じ scope を仮定したり、UI や readback interface がない場合に tool を捏造したりしてはいけません。
 
 今回の設定リクエストに限り、pending message の読み取り、WhatsApp message の送信、manual run／action の試行を行わず、設定の保存または更新と readback だけを実施します。この setup-only の禁止事項をタスクの runtime action に保存してはいけません。次の継続的な event 実行内容だけを action 欄へ貼り付けてください。
