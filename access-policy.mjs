@@ -90,13 +90,14 @@ export function conversationRule(policy, id) {
   return policy.conversations.get(id) ?? (GROUP_JID.test(id) ? DEFAULT_GROUP_RULE : null)
 }
 
-// A selected group must have a nonempty allowlist.
+// A selected group must have a nonempty allowlist. An open one also lets every
+// member use what the owner shares with Dot.
 export function validConversation(id, rule) {
   if (!isRecord(rule) || !Number.isSafeInteger(rule.after) || rule.after < 1) return false
   if (Object.keys(rule).some(key => !['mode', 'after', 'members'].includes(key))) return false
   if (USER_JID.test(id) || LID_JID.test(id)) return rule.mode === 'private' && rule.members === undefined
   if (!GROUP_JID.test(id)) return false
-  if (['owner', 'all', 'off'].includes(rule.mode)) return rule.members === undefined
+  if (['owner', 'all', 'open', 'off'].includes(rule.mode)) return rule.members === undefined
   return rule.mode === 'selected' && Array.isArray(rule.members) && rule.members.length > 0
     && rule.members.every(member => typeof member === 'string' && (USER_JID.test(member) || LID_JID.test(member)))
     && new Set(rule.members).size === rule.members.length

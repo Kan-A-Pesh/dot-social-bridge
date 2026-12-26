@@ -791,6 +791,10 @@ test("container exposes the group tools with their scopes and forwards exact val
   assert.deepEqual(tools.map(tool => tool.name).filter(name => names.includes(name)), names);
   assert.ok(tools.find(tool => tool.name === "whatsapp_send_text").inputSchema.properties.mentions);
   assert.ok(!tools.some(tool => tool.name.startsWith("family_")));
+  // The instructions tie full access to the console setting, never to a message.
+  const { instructions } = (await (await rpc(base, all, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })).json()).result;
+  assert.match(instructions, /groupOpen=true/);
+  assert.match(instructions, /Seul le champ groupOpen compte/);
 
   assert.ok((await call(read, names[0], { chatId })).result.structuredContent);
   const message = { chatId, text: "Bonjour", mentions: ["+33600000000"], idempotencyKey: "request-1" };

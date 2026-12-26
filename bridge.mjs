@@ -29,6 +29,8 @@ const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000
 const MEDIA_TYPES = ['image', 'video', 'document', 'audio']
 const MAX_VOICE_SECONDS = 10 * 60
 const MAX_VOICE_BYTES = 5 * 1024 * 1024
+// Baileys marks a message it could not decrypt with this stub type.
+const CIPHERTEXT_STUB = 2
 const VOICE_LOOKBACK_MS = 5 * 60_000
 const VOICE_WAIT_MS = 5 * 60_000
 const VOICE_UNAVAILABLE = '[Voice message could not be transcribed. Ask the sender to record it again in WhatsApp, keep it under 10 minutes, or write the request.]'
@@ -1119,7 +1121,7 @@ export class WhatsAppBridge extends EventEmitter {
       const lids = storedIdentities(message).filter(id => id.endsWith('@lid'))
       return pending && !actor.endsWith('@lid') && (!lids.length || lids.some(id => ownerIds.has(id)))
     }
-    return rule.mode === 'all' || (rule.mode === 'selected' && rule.members.includes(actor))
+    return ['all', 'open'].includes(rule.mode) || (rule.mode === 'selected' && rule.members.includes(actor))
   }
 
   // The returned check fails once the connection or the group members changed.
@@ -1225,6 +1227,9 @@ export class WhatsAppBridge extends EventEmitter {
         voiceFromRequester: own,
         ...(apart ? { voiceMessage: { ...this._messageView(voice, { groupAllowed: GROUP_JID.test(chatId) }), replyAllowed: false } } : {})
       } : {}),
+      // Read from the console setting, never from a message.
+      ...(message.id === source.id && GROUP_JID.test(chatId)
+        ? { groupOpen: conversationRule(this.accessPolicy, chatId).mode === 'open' } : {}),
       replyAllowed: message.id === source.id && message.fromMe === false
     }))
   }
@@ -1719,6 +1724,7 @@ export class WhatsAppBridge extends EventEmitter {
   askOwner({ chatId, sourceMessageId } = {}) {
     return this._queueSend(async () => {
       const group = await this._openGroup(chatId)
+      if (conversationRule(this.accessPolicy, chatId).mode === 'open') throw groupError('This group is open, answer in the group')
       const source = await this._groupSource(group, sourceMessageId)
       if (source.timestamp < Date.now() - 3600_000) throw groupError('This question is too old')
       const ticket = randomBytes(8).toString('hex')
@@ -2523,7 +2529,14 @@ export class WhatsAppBridge extends EventEmitter {
 
   async _onMessages(upsert) {
     const socket = this.socket
-    if (upsert?.type !== 'notify' || !Array.isArray(upsert.messages)) return
+    if (!Array.isArray(upsert?.messages)) return
+    // Counts only: nothing here may identify a person or a message.
+    const incoming = upsert.messages.filter((raw) => raw?.key?.fromMe === false && raw.key.remoteJid !== STATUS_BROADCAST)
+    const unreadable = incoming.filter((raw) => raw.messageStubType === CIPHERTEXT_STUB).length
+    // Baileys appends messages missed while disconnected, and also live setting notices, which have no content.
+    const appended = upsert.type === 'append' ? incoming.filter((raw) => extractContent(raw.message)).length : 0
+    if (unreadable || appended) this.logger?.warn?.({ unreadable, appended }, 'WhatsApp messages not processed')
+    if (upsert.type !== 'notify') return
     const pending = []
     for (const raw of upsert.messages) {
       const chatId = raw?.key?.remoteJid
