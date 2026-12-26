@@ -460,10 +460,11 @@
     panel.hidden = false
     const list = document.querySelector('#conversation-list')
     const active = state.whatsappConversations.filter(chat => chat.group && chat.mode !== 'off').length
-    elements.whatsappGroupStatus.textContent = String(active)
     elements.replyToggle.textContent = state.channels.whatsapp.autoReplyEnabled ? 'Mettre en pause' : 'Reprendre'
     elements.replyEntryState.textContent = state.channels.whatsapp.autoReplyEnabled ? 'Actives' : 'En pause'
     const ready = state.users.some(user => user.isOwner) && state.permissions.valid
+    elements.whatsappGroupStatus.textContent = ready && state.channels.whatsapp.autoReplyEnabled
+      ? `${active} groupe${active > 1 ? 's' : ''} actif${active > 1 ? 's' : ''}` : 'En pause'
     const status = document.querySelector('#conversation-status')
     if (!ready) status.textContent = 'Configure le propriétaire et vérifie les permissions avant activation.'
     else if (!state.channels.whatsapp.autoReplyEnabled) status.textContent = 'Toutes les réponses sont en pause.'

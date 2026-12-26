@@ -1102,3 +1102,46 @@ test("the permission deadline spans preparations and ends with a completed one",
   assert.equal(manager.health.lastDeliveryError, "permission_check_timeout");
   assert.deepEqual(delivered, ["slow"]);
 });
+
+test("saved webhooks of the removed family connections are dropped with their queue", async (t) => {
+  const delivered = [];
+  const options = {
+    exactChatOnly: true,
+    canDeliver: async () => true,
+    transport: async (request) => {
+      const response = echoVerification(request);
+      if (response.status === 204) delivered.push(String(request.url));
+      return response;
+    },
+  };
+  const context = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await context.cleanup();
+  });
+  await context.manager.start();
+  for (const principal of ["former-owner", "former-group", "owner"]) {
+    await context.manager.subscribe(subscription([CHAT_A], `https://hooks.example.test/${principal}`), principal);
+  }
+  await context.manager.stop();
+  await context.manager.publish(message());
+  // The state as the previous version saved it, with one waiting event for each.
+  const statePath = path.join(context.dataDir, "events-state.json");
+  const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+  assert.equal(state.queue.length, 3);
+  state.subscriptions[0].principal = "family-owner-first";
+  state.subscriptions[1].principal = "family-group-first";
+  await fs.writeFile(statePath, JSON.stringify(state));
+
+  restored = new EventSubscriptions({
+    ...options, dataDir: context.dataDir, logger: { error() {} },
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  await restored.start();
+  assert.deepEqual([...restored.subscriptions.values()].map(({ principal }) => principal), ["owner"]);
+  await waitUntil(() => restored.queue.length === 0);
+  await restored.publish(message({ id: "wamid-2" }));
+  await waitUntil(() => delivered.length === 2 && restored.queue.length === 0);
+  assert.deepEqual(delivered, Array(2).fill("https://hooks.example.test/owner"));
+});

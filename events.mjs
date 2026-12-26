@@ -596,6 +596,8 @@ export class EventSubscriptions {
     this.subscriptions.clear();
     for (const subscription of state.subscriptions) {
       if (!isStoredSubscription(subscription, this.adapter)) continue;
+      // The family connections no longer exist: nobody could unsubscribe these.
+      if (/^family-(?:owner|group)-/.test(subscription.principal)) continue;
       this.subscriptions.set(subscription.id, subscription);
     }
     this.queue = [];
