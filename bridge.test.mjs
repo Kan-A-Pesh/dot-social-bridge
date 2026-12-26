@@ -3047,7 +3047,7 @@ async function conversationFixture(t) {
   await writeFile(join(dir, 'owner-identities.json'), JSON.stringify({ version: 1, ownerIds: [owner] }), { mode: 0o600 })
   const { bridge, sockets, sentMessages } = createHarness(dir, {
     options: { ownerOnly: true },
-    groupMetadata: id => ({ id, participants: [...members].map(id => ({ id })) })
+    groupMetadata: id => ({ id, participants: [...members].map(member => typeof member === 'string' ? { id: member } : member) })
   })
   await bridge.start()
   t.after(async () => {
@@ -3371,6 +3371,71 @@ test('group names appear in the console as soon as WhatsApp reports the group', 
   assert.deepEqual([chat.name, chat.mode], ['Nouveau', 'owner'])
 })
 
+test('the member list identifies an owner named only by phone number', async t => {
+  const { bridge, events, group, owner, members, receive, send, mention } = await conversationFixture(t)
+  const phone = '33600000001@s.whatsapp.net', other = '33600000003@s.whatsapp.net'
+  members.add({ id: owner, phoneNumber: phone })
+  members.add({ id: '444444@lid', phoneNumber: other })
+  await receive('stranger', other, mention)
+  await receive('plain', phone)
+  await receive('owner', phone, mention)
+  assert.deepEqual(events.map(m => m.id), ['owner'])
+  await send(group, 'owner')
+  await assert.rejects(send(group, 'stranger'))
+
+  // The lookup fails on arrival: the check moves to the delivery, never away.
+  const pending = []
+  bridge.on('pendingMention', message => pending.push(message))
+  const { groupMetadata } = bridge.socket
+  bridge.socket.groupMetadata = async () => { throw new Error('offline') }
+  await receive('late-owner', phone, mention)
+  await receive('late-stranger', other, mention)
+  assert.deepEqual(pending.map(m => m.id), ['late-owner', 'late-stranger'])
+  const deliver = message => bridge.canDeliver({ ...message, timestamp: new Date(message.timestamp).toISOString() })
+  await assert.rejects(deliver(pending[0]), /offline/)
+  bridge.socket.groupMetadata = groupMetadata
+  assert.equal(await deliver(pending[0]), true)
+  assert.equal(await deliver(pending[1]), false)
+  await send(group, 'late-owner')
+  await assert.rejects(send(group, 'late-stranger'))
+})
+
+test('attachments of a group stay unavailable in the container', async t => {
+  const { bridge, group, configure, owner, members } = await conversationFixture(t)
+  members.add(owner)
+  bridge.ownerIdentities.allowOwnerGroups = true
+  for (const mode of ['all', 'off']) {
+    await configure(group, mode)
+    await assert.rejects(bridge.getMedia({ chatId: group, messageId: 'image' }), /not allowed/)
+  }
+})
+
+test('a member change while the send is being stored stops it without losing the request', async t => {
+  const { bridge, group, owner, a, members, receive, send, sentMessages, mention } = await openGroupFixture(t)
+  const changeDuring = async operation => {
+    const reserve = bridge._reserveSend
+    bridge._reserveSend = async function (entry) {
+      await reserve.call(this, entry)
+      members.delete(owner)
+      this.socket.ev.emit('group-participants.update', { id: group, participants: [owner], action: 'remove' })
+    }
+    await assert.rejects(operation(), /changed, try again/)
+    bridge._reserveSend = reserve
+    members.add(owner)
+  }
+  const request = { chatId: group, text: 'Bonjour', idempotencyKey: 'request01' }
+  await changeDuring(() => bridge.groupSend(request))
+  await receive('question', a, mention)
+  await changeDuring(() => bridge.askOwner({ chatId: group, sourceMessageId: 'question' }))
+  await receive('other', a, mention)
+  await changeDuring(() => send(group, 'other'))
+  assert.equal(sentMessages.length, 0)
+  await bridge.groupSend(request)
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'question' })
+  await send(group, 'other')
+  assert.deepEqual(sentMessages.map(m => m.chatId), [group, owner, group])
+})
+
 async function openGroupFixture(t) {
   const ctx = await conversationFixture(t)
   ctx.members.add(ctx.owner)
@@ -3395,7 +3460,10 @@ test('the owner can read a group and write in it once, with real mentions of cur
   assert.ok(!(await bridge.groupRecent({ chatId: group })).messages.some(m => m.text === 'private'))
 
   const phone = '33600000002@s.whatsapp.net'
-  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === phone ? b : null } }
+  members.delete(b)
+  members.add({ id: b, phoneNumber: phone })
+  // A cached link must never redirect a mention to another member.
+  bridge.socket.signalRepository = { lidMapping: { getLIDForPN: async id => id === '33600000009@s.whatsapp.net' ? a : null } }
   await bridge.groupSend({ ...args, text: 'Par numéro', mentions: ['+33 6 00 00 00 02'], idempotencyKey: 'request02' })
   assert.deepEqual(sentMessages[1].content.mentions, [b])
   await bridge.groupSend({ ...args, text: 'Sans mention', mentions: [], idempotencyKey: 'request03' })
@@ -3404,6 +3472,8 @@ test('the owner can read a group and write in it once, with real mentions of cur
   const refuse = (change, reason) => assert.rejects(bridge.groupSend({ ...args, idempotencyKey: 'request04', ...change }), reason)
   await refuse({ mentions: ['Même nom'] }, /not a current member/)
   await refuse({ mentions: ['444444@lid'] }, /not a current member/)
+  await refuse({ mentions: ['+33600000009'] }, /not a current member/)
+  await refuse({ text: 'Par numéro', mentions: [b] }, /same message/)
   await refuse({ mentions: [bot] }, /cannot mention itself/)
   await refuse({ idempotencyKey: 'request01', text: 'Autre' }, /already used/)
   await refuse({ chatId: owner }, /disabled or unknown/)
