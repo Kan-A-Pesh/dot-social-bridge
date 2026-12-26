@@ -1,0 +1,18 @@
+bridge.mjs
+  h_18aabf61e9fc32 1061-1062,1730,2479-2480,2482-2483,2485-2487,2499,2640
+bridge.test.mjs
+  h_18aabf61e9fc32 3524-3558
+docs/dot-groupes.fr.md
+  h_18aabf61e9fc32 20-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "892f0ca865d00f665d6040bad2dd4732f63c77a9",
+  "prompts": {},
+  "humans": {
+    "h_18aabf61e9fc32": {
+      "author": "Kan-A-Pesh <74819837+Kan-A-Pesh@users.noreply.github.com>"
+    }
+  }
+}
