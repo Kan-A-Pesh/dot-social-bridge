@@ -17,6 +17,8 @@ Le réglage se change dans `/admin` sur le domaine HTTPS du connecteur, sous **G
 
 Dot reprend le pseudo affiché pour s’adresser à la personne. Ce pseudo ne donne aucun droit : la présence dans le groupe est vérifiée auprès de WhatsApp avant chaque réponse. Pour **Membres choisis**, les participants proposés viennent des messages conservés, une personne silencieuse peut donc manquer.
 
+Quand une mention autorisée est transmise à Dot, le groupe voit « écrit… » jusqu’à la réponse, deux minutes au plus. Si Dot choisit de se taire, ce statut disparaît au bout de ces deux minutes.
+
 Chaque changement de réglage invalide les demandes encore en attente. Un message déjà transmis ne peut pas être rappelé. Informer les membres que leurs messages peuvent servir de contexte, même sans mention.
 
 ## Une seule tâche pour tous les groupes

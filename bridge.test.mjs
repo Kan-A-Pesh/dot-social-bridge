@@ -3521,6 +3521,41 @@ test('a member change while the send is being stored stops it without losing the
   assert.deepEqual(sentMessages.map(m => m.chatId), [group, owner, group])
 })
 
+test('an authorized group mention shows typing until it is answered, forwarded or invalidated', async t => {
+  const { bridge, group, a, receive, configure, send, mention } = await openGroupFixture(t)
+  const reads = [], states = []
+  bridge.socket.readMessages = async keys => reads.push(...keys)
+  bridge.socket.sendPresenceUpdate = async (state, jid) => states.push([state, jid])
+  let queued = 1
+  bridge.on('message', (message, published) => published({ queued }))
+  const composing = ['composing', group], paused = ['paused', group]
+  const next = () => states.splice(0)
+
+  await receive('ordinary', a)
+  queued = 0
+  await receive('unmatched', a, mention)
+  assert.deepEqual(next(), [])
+  queued = 1
+
+  await receive('answered', a, mention)
+  assert.deepEqual(next(), [composing])
+  await send(group, 'answered')
+  assert.deepEqual(next(), [paused])
+
+  await receive('forwarded', a, mention)
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'forwarded' })
+  assert.deepEqual(next(), [composing, paused])
+
+  await receive('invalidated', a, mention)
+  await configure(group, 'off')
+  assert.deepEqual(next(), [composing, paused])
+  await receive('disabled', a, mention)
+  assert.deepEqual(next(), [])
+  assert.equal(bridge.feedback.size, 0)
+  // Members never see an automatic read receipt.
+  assert.deepEqual(reads, [])
+})
+
 test('a reconnection while a reply is being stored stops it and frees the request', async t => {
   const { bridge, group, owner, a, members, receive, sentMessages, mention } = await openGroupFixture(t)
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
