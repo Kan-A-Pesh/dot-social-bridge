@@ -1,0 +1,16 @@
+server.mjs
+  h_18aabf61e9fc32 476,504-505,679
+server.test.mjs
+  h_18aabf61e9fc32 814-831
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "70298f2b776811b70838189f6b5301495f9b81dd",
+  "prompts": {},
+  "humans": {
+    "h_18aabf61e9fc32": {
+      "author": "Kan-A-Pesh <74819837+Kan-A-Pesh@users.noreply.github.com>"
+    }
+  }
+}
