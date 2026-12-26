@@ -1,0 +1,31 @@
+access-policy.mjs
+  h_18aabf61e9fc32 93-94,100
+bridge.test.mjs
+  h_18aabf61e9fc32 3587-3628,3630-3637
+  h_18aabf61e9fc32 3629
+server.mjs
+  h_18aabf61e9fc32 32,36,461
+console/console.js
+  h_18aabf61e9fc32 443,500,517-522,531
+server.test.mjs
+  h_18aabf61e9fc32 794-797
+docs/dot-groupes.fr.md
+  h_18aabf61e9fc32 16,25-34
+  h_18aabf61e9fc32 50
+bridge.mjs
+  h_18aabf61e9fc32 32-33,1124,1230-1232,1727,2532-2535,2537-2539
+  h_18aabf61e9fc32 2536
+access-policy.test.mjs
+  h_18aabf61e9fc32 198,203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "40e662c5ca57c9afb20765bbe174132d7b2d1ea8",
+  "prompts": {},
+  "humans": {
+    "h_18aabf61e9fc32": {
+      "author": "Kan-A-Pesh <74819837+Kan-A-Pesh@users.noreply.github.com>"
+    }
+  }
+}
