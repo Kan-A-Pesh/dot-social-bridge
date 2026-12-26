@@ -1,0 +1,16 @@
+bridge.mjs
+  h_18aabf61e9fc32 1642,1649-1651
+bridge.test.mjs
+  h_18aabf61e9fc32 3584-3590
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "16c01ce73cf871bde08d87abf6e9c01ae0a6eaca",
+  "prompts": {},
+  "humans": {
+    "h_18aabf61e9fc32": {
+      "author": "Kan-A-Pesh <74819837+Kan-A-Pesh@users.noreply.github.com>"
+    }
+  }
+}
