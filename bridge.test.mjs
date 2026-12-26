@@ -3432,6 +3432,37 @@ test('a phone number stops designating the owner once the member list says other
   assert.equal(sentMessages.length, 1)
 })
 
+test('a sender whose number now belongs to another member loses access, even with a saved LID', async t => {
+  const { bridge, events, group, owner, a, members, receive, configure, send, sentMessages, mention } = await conversationFixture(t)
+  const phone = '33600000001@s.whatsapp.net'
+  const event = () => ({ ...events.at(-1), timestamp: new Date(events.at(-1).timestamp).toISOString() })
+  members.add(owner)
+  for (const [mode, lid] of [['owner', owner], ['all', a]]) {
+    await configure(group, mode)
+    const ask = id => bridge._onMessages({ type: 'notify', messages: [{
+      key: { remoteJid: group, participant: phone, participantAlt: lid, id, fromMe: false },
+      messageTimestamp: Date.now() + 1000, message: { extendedTextMessage: { text: id, contextInfo: mention } }
+    }] })
+    const listed = { id: phone, lid }, reused = { id: '444444@lid', phoneNumber: phone }
+    members.add(listed)
+    await ask(mode)
+    assert.equal(events.at(-1).id, mode)
+    assert.equal(await bridge.canDeliver(event()), true)
+
+    members.delete(listed)
+    members.add(reused)
+    assert.equal(await bridge.canDeliver(event()), false)
+    await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: mode }), /unavailable/)
+    await assert.rejects(send(group, mode), /access denied/)
+    await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId: mode }), /not an authorized mention/)
+    const count = events.length
+    await ask(mode + '-late')
+    assert.equal(events.length, count)
+    assert.equal(sentMessages.length, 0)
+    members.delete(reused)
+  }
+})
+
 test('a member change during the delivery check postpones the event instead of dropping it', async t => {
   const { bridge, events, group, owner, members, receive, mention } = await conversationFixture(t)
   const phone = '33600000001@s.whatsapp.net'

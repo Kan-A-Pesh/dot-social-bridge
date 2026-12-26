@@ -67,6 +67,16 @@ function memberAddresses(metadata) {
   return metadata.participants.map(p => [p?.id, p?.lid, p?.phoneNumber].map(normalizeIdentityJid).filter(Boolean))
 }
 
+// The sender must be listed now, under the address they wrote from. A row giving
+// that address another LID than the message did designates somebody else.
+function senderIsListed(message, members) {
+  const isLid = (id) => id.endsWith('@lid')
+  const senderId = normalizeIdentityJid(message.senderId)
+  const lids = storedIdentities(message).filter(isLid)
+  return members.some((row) => row.includes(senderId)
+    && (!lids.length || !row.some(isLid) || row.some((id) => lids.includes(id))))
+}
+
 function textRequestHash(text, mentions) {
   return hashText(mentions.length ? JSON.stringify([text, mentions]) : text)
 }
@@ -1156,8 +1166,8 @@ export class WhatsAppBridge extends EventEmitter {
     if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
     const participants = memberAddresses(metadata)
     this._rememberOwner(message.chatId, participants)
+    if (!senderIsListed(message, participants)) return false
     const ids = new Set(participants.flat())
-    if (!ids.has(normalizeIdentityJid(message.senderId))) return false
     if (![...this.botIdentityIds].some(id => ids.has(id))) {
       await this._resolveBotAliases()
       check()
@@ -1734,8 +1744,7 @@ export class WhatsAppBridge extends EventEmitter {
     const source = this._findMessage(group.chatId, sourceMessageId)
     if (source && !this._groupMessageAddressesBot(group.chatId, source)) await this._resolveBotAliases()
     group.check()
-    if (!source || !this._conversationAllows(source)
-      || !group.members.some((row) => row.includes(normalizeIdentityJid(source.senderId)))) {
+    if (!source || !this._conversationAllows(source) || !senderIsListed(source, group.members)) {
       throw groupError('This message is not an authorized mention')
     }
     return source
