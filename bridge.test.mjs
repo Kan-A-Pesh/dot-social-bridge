@@ -3325,8 +3325,8 @@ test('a new group answers only its owner, by any address, until the setting chan
   await receive('plain', owner)
   await receive('everyone', owner, { ...mention, nonJidMentions: 1 })
   await receive('first', owner, mention)
-  // WhatsApp may name the owner by phone number and send the LID beside it.
-  members.add('33600000001@s.whatsapp.net')
+  // WhatsApp may name the owner by phone number, which the member list then links to the LID.
+  members.add({ id: '33600000001@s.whatsapp.net', lid: owner })
   await bridge._onMessages({ type: 'notify', messages: [{
     key: { remoteJid: group, participant: '33600000001@s.whatsapp.net', participantAlt: owner, id: 'by-phone', fromMe: false },
     messageTimestamp: Date.now() + 1000, message: { extendedTextMessage: { text: 'by-phone', contextInfo: mention } }
@@ -3450,16 +3450,20 @@ test('a sender whose number now belongs to another member loses access, even wit
     assert.equal(await bridge.canDeliver(event()), true)
 
     members.delete(listed)
-    members.add(reused)
-    assert.equal(await bridge.canDeliver(event()), false)
-    await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: mode }), /unavailable/)
-    await assert.rejects(send(group, mode), /access denied/)
-    await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId: mode }), /not an authorized mention/)
-    const count = events.length
-    await ask(mode + '-late')
-    assert.equal(events.length, count)
-    assert.equal(sentMessages.length, 0)
-    members.delete(reused)
+    const delivered = event()
+    // Without a LID in the row, the number proves membership but never ownership.
+    for (const row of mode === 'owner' ? [reused, phone] : [reused]) {
+      members.add(row)
+      assert.equal(await bridge.canDeliver(delivered), false)
+      await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: mode }), /unavailable/)
+      await assert.rejects(send(group, mode), /access denied/)
+      await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId: mode }), /not an authorized mention/)
+      const count = events.length
+      await ask(mode + '-late' + (row === phone ? '-unlinked' : ''))
+      assert.equal(events.length, count)
+      assert.equal(sentMessages.length, 0)
+      members.delete(row)
+    }
   }
 })
 

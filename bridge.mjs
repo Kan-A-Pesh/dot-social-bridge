@@ -1109,11 +1109,13 @@ export class WhatsAppBridge extends EventEmitter {
 
   _ruleAcceptsSender(rule, message, actor, pending) {
     if (rule.mode === 'owner') {
-      const ids = storedIdentities(message)
-      if (ids.some(id => this.ownerIdentities.ownerIds.has(id))) return true
-      // The owner is known by LID. A sender named only by phone number stays
-      // provisional until the current member list gives the matching LID.
-      return !ids.some(id => id.endsWith('@lid')) && (pending || this._ownerListedAs(message.chatId, actor))
+      const { ownerIds } = this.ownerIdentities
+      if (ownerIds.has(actor) || this._ownerListedAs(message.chatId, actor)) return true
+      // The owner is known by LID. A sender writing from a phone number stays
+      // provisional until the current member list links it to that LID. The LID
+      // saved with the message can only rule the owner out.
+      const lids = storedIdentities(message).filter(id => id.endsWith('@lid'))
+      return pending && !actor.endsWith('@lid') && (!lids.length || lids.some(id => ownerIds.has(id)))
     }
     return rule.mode === 'all' || (rule.mode === 'selected' && rule.members.includes(actor))
   }
