@@ -409,7 +409,6 @@ function jsonRpcError(id, code, message, data) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } };
 }
 
-const GROUP_TOOL_NAMES = new Set(["whatsapp_group_recent", "whatsapp_group_send", "whatsapp_ask_owner"]);
 const CHAT_ID_SCHEMA = { type: "string", minLength: 1, maxLength: 256 };
 const MENTIONS_SCHEMA = {
   type: "array", maxItems: 10, items: { type: "string", minLength: 5, maxLength: 64 },
@@ -474,6 +473,7 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
     ],
   });
   const socialEvents = Boolean(metaBridge || instagramPrivateBridge);
+  const whatsappTools = () => bridge.ownerOnly ? CONTAINER_TOOLS : TOOLS;
   const media = mediaStore || new MediaStore({ publicUrl: auth.issuer, now: config.now || Date.now });
   const rateLimit = createRateLimiter(config.now || Date.now);
   const logError = (context, error) => logger.error?.({ context, errorName: error?.name, errorCode: error?.code }, "request failed");
@@ -501,7 +501,8 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
       await auth.authenticateBearer(request.headers.authorization, [requiredMetaScope]);
       return callMetaTool({ name, args, bridge: metaBridge, media, mediaDownloader });
     }
-    if (!bridge.ownerOnly && GROUP_TOOL_NAMES.has(name)) throw Object.assign(new Error("Unknown tool"), { rpcCode: -32601 });
+    // Only a listed tool can be called, so each version keeps to its own access rules.
+    if (!whatsappTools().some(tool => tool.name === name)) throw Object.assign(new Error("Unknown tool"), { rpcCode: -32601 });
     switch (name) {
       case "whatsapp_status": {
         await auth.authenticateBearer(request.headers.authorization, ["whatsapp.read"]);
@@ -675,7 +676,7 @@ export async function createApp({ bridge, events, metaBridge = null, instagramPr
             instructions,
           } };
         case "tools/list":
-          return { jsonrpc: "2.0", id, result: { tools: [...(bridge.ownerOnly ? CONTAINER_TOOLS : TOOLS), ...(metaBridge ? META_TOOLS : []), ...(instagramPrivateBridge ? INSTAGRAM_PRIVATE_TOOLS : [])] } };
+          return { jsonrpc: "2.0", id, result: { tools: [...whatsappTools(), ...(metaBridge ? META_TOOLS : []), ...(instagramPrivateBridge ? INSTAGRAM_PRIVATE_TOOLS : [])] } };
         case "tools/call": {
           const params = message.params || {};
           if (typeof params.name !== "string") throw invalidParams("tool name is required");

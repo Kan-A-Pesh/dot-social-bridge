@@ -811,6 +811,24 @@ test("container exposes the group tools with their scopes and forwards exact val
   assert.equal((await call(all, names[1], message)).error.message, "Too many messages");
 });
 
+test("the container refuses the local group tools even when called directly", async t => {
+  const { base, bridge } = await fixture(t);
+  const { access_token } = await (await exchange(base, await register(base, "whatsapp.read"))).json();
+  const call = async (name, args) => (await rpc(base, access_token, "tools/call", { name, arguments: args })).json();
+  const calls = [];
+  bridge.getGroupInfo = () => { calls.push("info"); return { subject: "Groupe", description: "" }; };
+  bridge.getPendingReplies = () => { calls.push("pending"); return []; };
+  const requests = [
+    ["whatsapp_get_group_info", { chatId: "123456@g.us" }],
+    ["whatsapp_get_pending_replies", { scope: "groups", after: 1 }],
+  ];
+  for (const [name, args] of requests) assert.ok((await call(name, args)).result);
+  assert.deepEqual(calls, ["info", "pending"]);
+  bridge.ownerOnly = true;
+  for (const [name, args] of requests) assert.equal((await call(name, args)).error.code, -32601);
+  assert.equal(calls.length, 2);
+});
+
 test("grants of the removed group connection are deleted at startup", async t => {
   const { createAuthManager } = await import("./auth.mjs");
   const { base, dataDir } = await fixture(t);
