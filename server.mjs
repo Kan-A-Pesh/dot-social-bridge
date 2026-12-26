@@ -1076,7 +1076,7 @@ async function main() {
   const family = container ? familyConfig(process.env) : null;
   const bridge = new WhatsAppBridge({
     dataDir, logger, ownerOnly: container, family,
-    transcriber: container && process.env.ASSEMBLYAI_API_KEY ? createTranscriber({ apiKey: process.env.ASSEMBLYAI_API_KEY, logger }) : null,
+    transcriber: container ? createTranscriber({ apiKey: process.env.AI_GATEWAY_API_KEY }) : null,
   });
   const metaBridge = container ? null : new MetaBridge({
     dataDir,
