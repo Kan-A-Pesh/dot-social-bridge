@@ -3400,6 +3400,56 @@ test('the member list identifies an owner named only by phone number', async t =
   await assert.rejects(send(group, 'late-stranger'))
 })
 
+test('a phone number stops designating the owner once the member list says otherwise', async t => {
+  const { bridge, events, group, owner, members, receive, send, sentMessages, mention } = await conversationFixture(t)
+  const phone = '33600000001@s.whatsapp.net'
+  const listed = { id: owner, phoneNumber: phone }
+  members.add(listed)
+  await receive('kept', phone, mention)
+  await receive('moved', phone, mention)
+  assert.deepEqual(events.map(m => m.id), ['kept', 'moved'])
+  const event = id => {
+    const { timestamp, ...rest } = events.find(m => m.id === id)
+    return { ...rest, timestamp: new Date(timestamp).toISOString() }
+  }
+  // The link must be read again after a restart, not taken from the saved message.
+  await bridge.stop()
+  await bridge.start()
+  bridge.socket.ev.emit('connection.update', { connection: 'open' })
+  assert.equal(await bridge.canDeliver(event('kept')), true)
+  await send(group, 'kept')
+
+  for (const change of [
+    () => { members.delete(listed); members.add(owner); members.add({ id: '444444@lid', phoneNumber: phone }) },
+    () => members.add(listed) // The same number listed twice designates nobody.
+  ]) {
+    change()
+    assert.equal(await bridge.canDeliver(event('moved')), false)
+    await assert.rejects(send(group, 'moved'), /access denied/)
+    await assert.rejects(bridge.getMessages({ chatId: group, sourceMessageId: 'moved' }), /unavailable/)
+    await assert.rejects(bridge.askOwner({ chatId: group, sourceMessageId: 'moved' }), /not an authorized mention/)
+  }
+  assert.equal(sentMessages.length, 1)
+})
+
+test('a member change during the delivery check postpones the event instead of dropping it', async t => {
+  const { bridge, events, group, owner, members, receive, mention } = await conversationFixture(t)
+  const phone = '33600000001@s.whatsapp.net'
+  members.add({ id: owner, phoneNumber: phone })
+  await receive('question', phone, mention)
+  const event = { ...events[0], timestamp: new Date(events[0].timestamp).toISOString() }
+  const change = () => bridge.socket.ev.emit('group-participants.update', { id: group, participants: [], action: 'add' })
+  const { groupMetadata } = bridge.socket
+  bridge.socket.groupMetadata = async id => { change(); return groupMetadata(id) }
+  await assert.rejects(bridge.canDeliver(event), /changed, try again/)
+  bridge.socket.groupMetadata = groupMetadata
+  const settle = bridge._settleVoice
+  bridge._settleVoice = async function (...args) { await settle.apply(this, args); change() }
+  await assert.rejects(bridge.canDeliver(event), /changed, try again/)
+  bridge._settleVoice = settle
+  assert.equal(await bridge.canDeliver(event), true)
+})
+
 test('attachments of a group stay unavailable in the container', async t => {
   const { bridge, group, configure, owner, members } = await conversationFixture(t)
   members.add(owner)
@@ -3434,6 +3484,55 @@ test('a member change while the send is being stored stops it without losing the
   await bridge.askOwner({ chatId: group, sourceMessageId: 'question' })
   await send(group, 'other')
   assert.deepEqual(sentMessages.map(m => m.chatId), [group, owner, group])
+})
+
+test('a reconnection while a reply is being stored stops it and frees the request', async t => {
+  const { bridge, group, owner, a, members, receive, sentMessages, mention } = await openGroupFixture(t)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const replies = {
+    text: r => bridge.sendText({ ...r, text: 'Bonjour' }),
+    image: r => bridge.sendImage({ ...r, imageBase64: png.toString('base64') }),
+    document: r => bridge.sendMedia({ ...r, kind: 'document', data: Buffer.from('%PDF-1.4'), mimetype: 'application/pdf', fileName: 'a.pdf' })
+  }
+  for (const [id, send] of Object.entries(replies)) {
+    await receive(id, a, mention)
+    const request = { chatId: group, idempotencyKey: 'dot-auto:' + id }
+    const reserve = bridge._reserveSend
+    bridge._reserveSend = async function (entry) {
+      await reserve.call(this, entry)
+      await this._connect()
+      this.socket.ev.emit('connection.update', { connection: 'open' })
+      members.delete(a)
+    }
+    await assert.rejects(send(request), /changed, try again/)
+    bridge._reserveSend = reserve
+    assert.equal(bridge.store.data.idempotency[request.idempotencyKey], undefined)
+    await assert.rejects(send(request), /access denied/)
+    members.add(a)
+  }
+  assert.equal(sentMessages.length, 0)
+  // The refused reply left no trace: the same mention can still reach the owner.
+  await bridge.askOwner({ chatId: group, sourceMessageId: 'text' })
+  assert.deepEqual(sentMessages.map(m => m.chatId), [owner])
+})
+
+test('a refused retry keeps the reservation of a reply that may already be sent', async t => {
+  const { bridge, group, a, receive, send, mention } = await openGroupFixture(t)
+  await receive('question', a, mention)
+  const { sendMessage } = bridge.socket
+  bridge.socket.sendMessage = async () => { throw new Error('uncertain') }
+  await assert.rejects(send(group, 'question'), /uncertain/)
+  bridge.socket.sendMessage = sendMessage
+  const { messageId } = bridge.store.data.idempotency['dot-auto:question']
+  const dispatch = bridge._dispatchSend
+  bridge._dispatchSend = function (...args) {
+    this.socket.ev.emit('group-participants.update', { id: group, participants: [], action: 'add' })
+    return dispatch.apply(this, args)
+  }
+  await assert.rejects(send(group, 'question'), /changed, try again/)
+  bridge._dispatchSend = dispatch
+  assert.equal(bridge.store.data.idempotency['dot-auto:question'].messageId, messageId)
+  assert.equal(await send(group, 'question'), messageId)
 })
 
 async function openGroupFixture(t) {

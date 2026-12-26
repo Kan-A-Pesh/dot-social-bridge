@@ -800,6 +800,7 @@ export class WhatsAppBridge extends EventEmitter {
     }
     this.groupMetadataCache = new Map()
     this.rosterVersions = new Map()
+    this.ownerAddresses = new Map()
     this.botIdentityIds = new Set()
   }
 
@@ -1099,28 +1100,37 @@ export class WhatsAppBridge extends EventEmitter {
   _ruleAcceptsSender(rule, message, actor, pending) {
     if (rule.mode === 'owner') {
       const ids = storedIdentities(message)
+      if (ids.some(id => this.ownerIdentities.ownerIds.has(id))) return true
       // The owner is known by LID. A sender named only by phone number stays
-      // provisional until the member list gives the matching LID.
-      return ids.some(id => this.ownerIdentities.ownerIds.has(id)) || (pending && !ids.some(id => id.endsWith('@lid')))
+      // provisional until the current member list gives the matching LID.
+      return !ids.some(id => id.endsWith('@lid')) && (pending || this._ownerListedAs(message.chatId, actor))
     }
     return rule.mode === 'all' || (rule.mode === 'selected' && rule.members.includes(actor))
   }
 
-  // Completes what the message alone does not say: whether it mentions Dot, and
-  // whether a sender named only by phone number is the owner.
-  async _resolveMention(message) {
-    if (!GROUP_JID.test(message.chatId)) return
-    if (!this._mentionedJidsIncludeBot(message._mentionedJids)) await this._resolveBotAliases()
-    const ids = storedIdentities(message)
-    if (!this.ownerOnly || conversationRule(this.accessPolicy, message.chatId).mode !== 'owner'
-      || ids.some(id => id.endsWith('@lid')) || !this._mentionedJidsIncludeBot(message._mentionedJids)) return
-    const socket = this.socket
-    if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
-    const metadata = await socket.groupMetadata(message.chatId)
-    if (socket !== this.socket) throw new Error('WhatsApp connection changed during membership lookup')
-    if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return
-    const rows = memberAddresses(metadata).filter(row => row.some(id => ids.includes(id)))
-    if (rows.length === 1) message._senderIds = [...new Set([...ids, ...rows[0]])]
+  // The returned check fails once the connection or the group members changed.
+  _groupGuard(chatId) {
+    const { socket } = this
+    const roster = this._rosterVersion(chatId)
+    return () => {
+      if (socket !== this.socket || this.status !== 'connected' || roster !== this._rosterVersion(chatId)) {
+        throw groupError('Group access changed, try again')
+      }
+    }
+  }
+
+  // Never saved with a message: a phone number may later belong to another member.
+  _rememberOwner(chatId, members) {
+    const { ownerIds } = this.ownerIdentities
+    const addresses = members.filter(row => row.some(id => ownerIds.has(id))).flat()
+      .filter(id => members.filter(row => row.includes(id)).length === 1)
+    this.ownerAddresses.set(chatId, { socket: this.socket, roster: this._rosterVersion(chatId), ownerIds, addresses })
+  }
+
+  _ownerListedAs(chatId, id) {
+    const known = this.ownerAddresses.get(chatId)
+    return known?.socket === this.socket && known.roster === this._rosterVersion(chatId)
+      && known.ownerIds === this.ownerIdentities.ownerIds && known.addresses.includes(id)
   }
 
   async _resolveBotAliases() {
@@ -1135,24 +1145,22 @@ export class WhatsAppBridge extends EventEmitter {
   async _currentParticipants(message) {
     if (!this._conversationAllows(message, { pendingMention: true })) return false
     if (!GROUP_JID.test(message.chatId)) return []
-    const socket = this.socket
+    const { socket } = this
     if (!socket || this.status !== 'connected') throw new Error('WhatsApp is not connected')
-    await this._resolveMention(message)
-    if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
-    if (!this._conversationAllows(message)) return false
+    const check = this._groupGuard(message.chatId)
+    if (!this._groupMessageAddressesBot(message.chatId, message)) await this._resolveBotAliases()
+    check()
+    if (!this._groupMessageAddressesBot(message.chatId, message)) return false
     const metadata = await socket.groupMetadata(message.chatId)
-    if (socket !== this.socket || this.status !== 'connected') {
-      throw new Error('WhatsApp connection changed during membership lookup')
-    }
+    check()
     if (metadata?.id !== message.chatId || !Array.isArray(metadata.participants)) return false
     const participants = memberAddresses(metadata)
+    this._rememberOwner(message.chatId, participants)
     const ids = new Set(participants.flat())
-    const senderId = normalizeIdentityJid(message.senderId)
-    if (!participants.some(identities => identities.includes(senderId))) return false
+    if (!ids.has(normalizeIdentityJid(message.senderId))) return false
     if (![...this.botIdentityIds].some(id => ids.has(id))) {
-      const aliases = await this._identityAliases(this.botIdentityIds, { propagateFailure: true })
-      if (socket !== this.socket || this.status !== 'connected') throw new Error('WhatsApp connection changed during alias lookup')
-      this.botIdentityIds = aliases
+      await this._resolveBotAliases()
+      check()
     }
     return this._conversationAllows(message) && [...this.botIdentityIds].some(id => ids.has(id)) ? participants : false
   }
@@ -1377,9 +1385,11 @@ export class WhatsAppBridge extends EventEmitter {
   // caller must then wait outside its own locks and ask again before sending.
   // isLive tells whether that caller still needs the delivery.
   async canDeliver(event, isLive = () => true) {
+    const check = this._groupGuard(event.chatId)
     const members = await this._deliveryAllowed(event)
     if (!members) return false
     await this._settleVoice(event, members)
+    if (GROUP_JID.test(event.chatId)) check()
     const source = this._findMessage(event.chatId, event.id)
     // Settling may wait for the disk: access may have been revoked meanwhile.
     if (!source || !this._replyStillAllowed(source)) return false
@@ -1623,11 +1633,10 @@ export class WhatsAppBridge extends EventEmitter {
   async _openGroup(chatId) {
     const rule = this._openGroupRule(chatId)
     const socket = this.socket
-    const roster = this._rosterVersion(chatId)
+    const unchanged = this._groupGuard(chatId)
     const check = () => {
-      if (socket !== this.socket || rule !== this._openGroupRule(chatId) || roster !== this._rosterVersion(chatId)) {
-        throw groupError('Group access changed, try again')
-      }
+      if (rule !== this._openGroupRule(chatId)) throw groupError('Group access changed, try again')
+      unchanged()
     }
     this._refreshBotIdentitySeeds()
     const [owners, bots, metadata] = await Promise.all([
@@ -1641,6 +1650,7 @@ export class WhatsAppBridge extends EventEmitter {
     if (![owners, bots].every((ids) => members.some((row) => row.some((id) => ids.has(id))))) {
       throw groupError('The owner and Dot must both be members of this group')
     }
+    this._rememberOwner(chatId, members)
     return { chatId, socket, members, check, subject: boundedString(metadata.subject, 256, 1024) || chatId }
   }
 
@@ -1721,7 +1731,7 @@ export class WhatsAppBridge extends EventEmitter {
 
   async _groupSource(group, sourceMessageId) {
     const source = this._findMessage(group.chatId, sourceMessageId)
-    if (source) await this._resolveMention(source)
+    if (source && !this._groupMessageAddressesBot(group.chatId, source)) await this._resolveBotAliases()
     group.check()
     if (!source || !this._conversationAllows(source)
       || !group.members.some((row) => row.includes(normalizeIdentityJid(source.senderId)))) {
@@ -1739,18 +1749,14 @@ export class WhatsAppBridge extends EventEmitter {
       return { messageId: prior.messageId }
     }
     const entry = { ...request, contentHash: hashText(content.text), requestType: 'group', messageId: newMessageId(), status: 'pending', createdAt: Date.now() }
-    await this._reserveSend(entry)
-    try {
-      group.check()
-      if (source && !this._conversationAllows(source)) throw groupError('This message is not an authorized mention')
-    } catch (error) {
-      // Nothing was sent, so the same request may be tried again.
-      await this._releaseSend(entry)
-      throw error
-    }
     const quoted = source && entry.chatId === group.chatId
-    const sent = await group.socket.sendMessage(entry.chatId, content, {
-      messageId: entry.messageId, ...(quoted ? { quoted: quotedIncomingMessage(source) } : {})
+    const sent = await this._dispatchSend(entry, content, {
+      isNew: true,
+      quoted: quoted ? source : null,
+      check: () => {
+        group.check()
+        if (source && !this._conversationAllows(source)) throw groupError('This message is not an authorized mention')
+      }
     })
     await this._mutateStore(() => {
       entry.status = 'sent'
@@ -1868,6 +1874,23 @@ export class WhatsAppBridge extends EventEmitter {
     }))
   }
 
+  // Access is checked once more, with nothing in between, before WhatsApp gets
+  // the message. A refusal frees the reservation made here, so the request may be
+  // tried again. An earlier one stays: its message may already have been sent.
+  async _dispatchSend(entry, content, { isNew, quoted, check }) {
+    if (isNew) await this._reserveSend(entry)
+    try {
+      check()
+    } catch (error) {
+      if (isNew) await this._releaseSend(entry)
+      throw error
+    }
+    return this.socket.sendMessage(entry.chatId, content, {
+      messageId: entry.messageId,
+      ...(quoted ? { quoted: quotedIncomingMessage(quoted) } : {})
+    })
+  }
+
   _releaseSend(entry) {
     return this._queueStoreWrite(() => {
       const { [entry.key]: released, ...idempotency } = this.store.data.idempotency
@@ -1880,7 +1903,7 @@ export class WhatsAppBridge extends EventEmitter {
       throw new Error('WhatsApp is not connected')
     }
     this._validateSendPolicy(chatId, idempotencyKey)
-    const roster = this._rosterVersion(chatId)
+    const guard = this._groupGuard(chatId)
     const textHash = textRequestHash(text, mentions)
     let entry = this.store.data.idempotency[idempotencyKey]
     if (entry && (
@@ -1903,7 +1926,8 @@ export class WhatsAppBridge extends EventEmitter {
       content = this._mentionMembers(text, mentions, members)
     }
 
-    if (!entry) {
+    const isNew = !entry
+    if (isNew) {
       entry = {
         key: idempotencyKey,
         chatId,
@@ -1914,13 +1938,16 @@ export class WhatsAppBridge extends EventEmitter {
         status: 'pending',
         createdAt: Date.now()
       }
-      await this._reserveSend(entry)
     }
 
-    if (isAutomaticReply) this._validateAutomaticReplyPolicy(source, chatId, roster)
-    const sent = await this.socket.sendMessage(chatId, content, {
-      messageId: entry.messageId,
-      ...(source ? { quoted: quotedIncomingMessage(source) } : {})
+    const sent = await this._dispatchSend(entry, content, {
+      isNew,
+      quoted: source,
+      check: () => {
+        if (!isAutomaticReply) return
+        if (GROUP_JID.test(chatId)) guard()
+        this._validateAutomaticReplyPolicy(source, chatId)
+      }
     })
     await this._mutateStore(() => {
       entry.messageId = sent?.key?.id || entry.messageId
@@ -1946,7 +1973,7 @@ export class WhatsAppBridge extends EventEmitter {
       throw new Error('WhatsApp is not connected')
     }
     this._validateSendPolicy(chatId, idempotencyKey)
-    const roster = this._rosterVersion(chatId)
+    const guard = this._groupGuard(chatId)
     const imageHash = hashText(image)
     const captionHash = hashText(caption)
     let entry = this.store.data.idempotency[idempotencyKey]
@@ -1965,7 +1992,8 @@ export class WhatsAppBridge extends EventEmitter {
     if (isAutomaticReply) source = await this._validateAutomaticReply(chatId, idempotencyKey, false)
     if (isAutomaticReply) source = await this._validateAutomaticReply(chatId, idempotencyKey, true)
 
-    if (!entry) {
+    const isNew = !entry
+    if (isNew) {
       entry = {
         key: idempotencyKey,
         chatId,
@@ -1978,13 +2006,16 @@ export class WhatsAppBridge extends EventEmitter {
         status: 'pending',
         createdAt: Date.now()
       }
-      await this._reserveSend(entry)
     }
 
-    if (isAutomaticReply) this._validateAutomaticReplyPolicy(source, chatId, roster)
-    const sent = await this.socket.sendMessage(chatId, { image, mimetype, caption }, {
-      messageId: entry.messageId,
-      ...(source ? { quoted: quotedIncomingMessage(source) } : {})
+    const sent = await this._dispatchSend(entry, { image, mimetype, caption }, {
+      isNew,
+      quoted: source,
+      check: () => {
+        if (!isAutomaticReply) return
+        if (GROUP_JID.test(chatId)) guard()
+        this._validateAutomaticReplyPolicy(source, chatId)
+      }
     })
     await this._mutateStore(() => {
       entry.messageId = sent?.key?.id || entry.messageId
@@ -2010,7 +2041,7 @@ export class WhatsAppBridge extends EventEmitter {
       throw new Error('WhatsApp is not connected')
     }
     this._validateSendPolicy(chatId, idempotencyKey)
-    const roster = this._rosterVersion(chatId)
+    const guard = this._groupGuard(chatId)
     let entry = this.store.data.idempotency[idempotencyKey]
     if (entry && (
       entry.chatId !== chatId
@@ -2025,7 +2056,8 @@ export class WhatsAppBridge extends EventEmitter {
     if (isAutomaticReply) source = await this._validateAutomaticReply(chatId, idempotencyKey, false)
     if (isAutomaticReply) source = await this._validateAutomaticReply(chatId, idempotencyKey, true)
 
-    if (!entry) {
+    const isNew = !entry
+    if (isNew) {
       entry = {
         key: idempotencyKey,
         chatId,
@@ -2039,17 +2071,20 @@ export class WhatsAppBridge extends EventEmitter {
         status: 'pending',
         createdAt: Date.now()
       }
-      await this._reserveSend(entry)
     }
 
     const seconds = kind === 'video' ? mp4DurationSeconds(media) : null
     const content = kind === 'video'
       ? { video: media, mimetype, caption, ...(seconds === null ? {} : { seconds }) }
       : { document: media, mimetype, fileName, caption }
-    if (isAutomaticReply) this._validateAutomaticReplyPolicy(source, chatId, roster)
-    const sent = await this.socket.sendMessage(chatId, content, {
-      messageId: entry.messageId,
-      ...(source ? { quoted: quotedIncomingMessage(source) } : {})
+    const sent = await this._dispatchSend(entry, content, {
+      isNew,
+      quoted: source,
+      check: () => {
+        if (!isAutomaticReply) return
+        if (GROUP_JID.test(chatId)) guard()
+        this._validateAutomaticReplyPolicy(source, chatId)
+      }
     })
     await this._mutateStore(() => {
       entry.messageId = sent?.key?.id || entry.messageId
@@ -2244,12 +2279,11 @@ export class WhatsAppBridge extends EventEmitter {
     ))
     if (!source) throw new Error('dot-auto idempotencyKey does not reference an incoming message in this chat')
     if (this._awaitsTranscription(source)) throw new Error('dot-auto source is still being transcribed')
-    if (this.ownerOnly) await this._resolveMention(source)
-    this._validateAutomaticReplyPolicy(source, chatId)
     if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId)) {
       if (requireFreshGroup && !await this._currentParticipants(source)) throw new Error('Conversation access denied')
       return source
     }
+    this._validateAutomaticReplyPolicy(source, chatId)
     if (!GROUP_JID.test(chatId)) {
       if (senderRoleForMessage(source, this.ownerIdentities.ownerIds) !== 'owner') {
         throw new Error('dot-auto source is not an owner direct message')
@@ -2271,8 +2305,7 @@ export class WhatsAppBridge extends EventEmitter {
     return source
   }
 
-  _validateAutomaticReplyPolicy(source, chatId, roster = this._rosterVersion(chatId)) {
-    if (this.ownerOnly && roster !== this._rosterVersion(chatId)) throw groupError('Group members changed, try again')
+  _validateAutomaticReplyPolicy(source, chatId) {
     if (this.ownerOnly && !this.ownerIdentities.ownerIds.has(chatId) && !this._conversationAllows(source)) {
       throw new Error('Conversation access denied')
     }
