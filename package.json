@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.2.4",
+    "ai": "7.1.20",
     "pino": "10.4.0",
     "qrcode": "1.5.4"
   }

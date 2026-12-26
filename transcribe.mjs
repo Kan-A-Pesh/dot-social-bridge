@@ -1,8 +1,8 @@
-import { setTimeout as delay } from "node:timers/promises";
+import { createGateway, transcribe } from "ai";
 
-// The EU region keeps audio in the EU and never uses it for model training.
-const API = "https://api.eu.assemblyai.com/v2";
-const MODELS = ["assemblyai-stt-3-7", "universal-2"];
+const MODEL = "microsoft/mai-transcribe-2.5";
+// The request fails rather than reach a provider that keeps or trains on audio.
+const PRIVACY = { zeroDataRetention: true, disallowPromptTraining: true };
 
 function transcriptionError(message) {
   return Object.assign(new Error(message), { code: "ETRANSCRIBE" });
@@ -90,56 +90,30 @@ function opusPacketMs(packet) {
   return frames > 0 && frame * frames <= 120 ? frame * frames : null;
 }
 
-export function createTranscriber({ apiKey, logger = console, fetch: request = fetch, timeoutMs = 45_000, pollMs = 1_000 }) {
-  if (typeof apiKey !== "string" || !apiKey.trim()) throw new TypeError("apiKey is required");
+export function createTranscriber({ apiKey, fetch: request = fetch, timeoutMs = 45_000 }) {
+  // The key is optional: without a usable one, voice notes stay untranscribed.
+  if (!apiKey?.trim()) return null;
+  const gateway = createGateway({
+    apiKey: apiKey.trim(),
+    fetch: (url, options) => request(url, { ...options, redirect: "error" }),
+  });
 
-  async function call(path, { signal, method = "GET", body, contentType }) {
-    const response = await request(`${API}${path}`, {
-      method,
-      body,
-      signal,
-      redirect: "error",
-      headers: { authorization: apiKey.trim(), ...(contentType ? { "content-type": contentType } : {}) },
-    });
-    if (!response.ok) throw transcriptionError(`Transcription service returned ${response.status}`);
-    return response.json();
-  }
-
-  return async function transcribe(audio) {
-    const signal = AbortSignal.timeout(timeoutMs);
-    let id;
-    let uploaded = false;
+  return async function transcribeVoice(audio) {
+    let text;
     try {
-      const { upload_url: audioUrl } = await call("/upload", {
-        signal, method: "POST", body: audio, contentType: "application/octet-stream",
-      });
-      uploaded = true;
-      if (typeof audioUrl !== "string") throw transcriptionError("Transcription upload failed");
-      let job = await call("/transcript", {
-        signal,
-        method: "POST",
-        contentType: "application/json",
-        body: JSON.stringify({ audio_url: audioUrl, speech_models: MODELS, language_detection: true }),
-      });
-      if (typeof job.id !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(job.id)) throw transcriptionError("Transcription was not created");
-      id = job.id;
-      while (job.status === "queued" || job.status === "processing") {
-        await delay(pollMs, undefined, { signal });
-        job = await call(`/transcript/${id}`, { signal });
-      }
-      if (job.status !== "completed" || typeof job.text !== "string" || !job.text.trim()) {
-        throw transcriptionError("Transcription produced no text");
-      }
-      return job.text.trim();
-    } finally {
-      // Deleting the transcript also deletes the uploaded audio. A failure keeps
-      // the transcript usable but leaves the provider's normal retention in place.
-      try {
-        if (id) await call(`/transcript/${id}`, { signal: AbortSignal.timeout(5_000), method: "DELETE" });
-        else if (uploaded) throw transcriptionError("No transcript to delete");
-      } catch (error) {
-        logger.warn?.({ errorName: error?.name }, "Voice note cleanup failed; AssemblyAI retention applies");
-      }
+      ({ text } = await transcribe({
+        model: gateway.transcriptionModel(MODEL),
+        audio,
+        maxRetries: 0,
+        abortSignal: AbortSignal.timeout(timeoutMs),
+        providerOptions: { gateway: PRIVACY },
+      }));
+    } catch (error) {
+      // SDK errors can carry the request and the response: keep only the status.
+      const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : undefined;
+      throw Object.assign(transcriptionError("Transcription request failed"), { statusCode });
     }
+    if (typeof text !== "string" || !text.trim()) throw transcriptionError("Transcription produced no text");
+    return text.trim();
   };
 }

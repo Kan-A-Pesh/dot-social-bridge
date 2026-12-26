@@ -1,75 +1,71 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import { createTranscriber, voiceSeconds } from "./transcribe.mjs";
 import { oggPage as page, opusHead, opusIntro, opusTags, voiceNote } from "./voice-fixture.mjs";
 
-function service({ results = [{ status: "completed", text: " Bonjour " }], uploadStatus = 200, onPoll } = {}) {
+function service(reply = () => Response.json({ text: " Bonjour " })) {
   const calls = [];
   const fetch = async (url, options) => {
-    calls.push({ url, ...options });
-    options.signal.throwIfAborted();
-    if (url.endsWith("/upload")) return Response.json({ upload_url: "https://cdn.example/audio" }, { status: uploadStatus });
-    if (options.method === "POST") return Response.json({ id: "job-1", status: "queued" });
-    if (options.method === "DELETE") return Response.json({ id: "job-1" });
-    onPoll?.();
-    return Response.json({ id: "job-1", ...(results.length > 1 ? results.shift() : results[0]) });
+    calls.push({ url: String(url), ...options });
+    return reply(options);
   };
   return { calls, fetch };
 }
 
-test("transcribes through the EU service and deletes the remote copy", async () => {
-  const { calls, fetch } = service({ results: [{ status: "processing" }, { status: "completed", text: " Bonjour " }] });
-  const audio = Buffer.from("OggS-audio");
-  assert.equal(await createTranscriber({ apiKey: "key", fetch, pollMs: 1 })(audio), "Bonjour");
-  assert.deepEqual(calls.map(({ method, url }) => `${method} ${url}`), [
-    "POST https://api.eu.assemblyai.com/v2/upload",
-    "POST https://api.eu.assemblyai.com/v2/transcript",
-    "GET https://api.eu.assemblyai.com/v2/transcript/job-1",
-    "GET https://api.eu.assemblyai.com/v2/transcript/job-1",
-    "DELETE https://api.eu.assemblyai.com/v2/transcript/job-1",
-  ]);
-  assert.equal(calls[0].body, audio);
-  assert.ok(calls.every((call) => call.headers.authorization === "key" && call.redirect === "error"));
-  assert.deepEqual(JSON.parse(calls[1].body), {
-    audio_url: "https://cdn.example/audio", speech_models: ["assemblyai-stt-3-7", "universal-2"], language_detection: true,
-  });
+test("transcribes through the AI Gateway without retention or training", async () => {
+  const { calls, fetch } = service();
+  const audio = voiceNote(1);
+  assert.equal(await createTranscriber({ apiKey: " key ", fetch })(audio), "Bonjour");
+  assert.equal(calls.length, 1);
+  const [{ url, method, headers, body, redirect }] = calls;
+  assert.equal(new URL(url).origin, "https://ai-gateway.vercel.sh");
+  assert.equal(method, "POST");
+  assert.equal(redirect, "error");
+  const sent = new Headers(headers);
+  assert.equal(sent.get("authorization"), "Bearer key");
+  assert.equal(sent.get("ai-model-id"), "microsoft/mai-transcribe-2.5");
+  const payload = JSON.parse(body);
+  assert.equal(payload.audio, audio.toString("base64"));
+  assert.equal(payload.mediaType, "audio/ogg");
+  assert.deepEqual(payload.providerOptions, { gateway: { zeroDataRetention: true, disallowPromptTraining: true } });
 });
 
-test("rejects failed or silent transcripts and still deletes them", async () => {
-  for (const result of [{ status: "error", error: "private detail" }, { status: "completed", text: "  " }, { status: "completed", text: null }]) {
-    const { calls, fetch } = service({ results: [result] });
-    await assert.rejects(createTranscriber({ apiKey: "key", fetch, pollMs: 1 })(Buffer.from("x")), { code: "ETRANSCRIBE", message: "Transcription produced no text" });
-    assert.equal(calls.at(-1).method, "DELETE");
+test("rejects silent transcripts", async () => {
+  for (const text of ["", "  "]) {
+    const { calls, fetch } = service(() => Response.json({ text }));
+    await assert.rejects(createTranscriber({ apiKey: "key", fetch })(voiceNote(1)), { code: "ETRANSCRIBE" });
+    assert.equal(calls.length, 1);
   }
 });
 
-test("stops on a rejected key or timeout", async () => {
-  const denied = service({ uploadStatus: 401 });
-  await assert.rejects(createTranscriber({ apiKey: "key", fetch: denied.fetch })(Buffer.from("x")), /returned 401/);
-  assert.equal(denied.calls.length, 1);
-
-  const slow = service({ results: [{ status: "processing" }] });
-  await assert.rejects(createTranscriber({ apiKey: "key", fetch: slow.fetch, pollMs: 1, timeoutMs: 30 })(Buffer.from("x")));
-  assert.equal(slow.calls.at(-1).method, "DELETE");
-  assert.throws(() => createTranscriber({ apiKey: " " }), /apiKey/);
+test("tries once and keeps private details out of errors", async () => {
+  for (const status of [401, 403, 429, 500]) {
+    const { calls, fetch } = service(() => Response.json({ error: { message: "private detail", type: "x" } }, { status }));
+    await assert.rejects(createTranscriber({ apiKey: "secret-key", fetch })(voiceNote(1)), (error) => {
+      assert.equal(error.code, "ETRANSCRIBE");
+      assert.equal(error.message, "Transcription request failed");
+      assert.equal(error.statusCode, status);
+      assert.doesNotMatch(inspect(error, { depth: null }), /secret-key|private detail|T2dnUw/);
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  }
 });
 
-test("reports a failed remote cleanup without losing the transcript", async () => {
-  const warnings = [];
-  const logger = { warn: (...args) => warnings.push(args) };
-  const kept = service();
-  const failing = (matches) => async (url, options) => matches(url, options)
-    ? Response.json({ error: "private detail" }, { status: 500 })
-    : kept.fetch(url, options);
-  const options = { apiKey: "secret-key", logger, pollMs: 1 };
-  assert.equal(await createTranscriber({ ...options, fetch: failing((_url, { method }) => method === "DELETE") })(Buffer.from("x")), "Bonjour");
-  assert.equal(warnings.length, 1);
-  // The audio is uploaded but no transcript exists to delete it with.
-  await assert.rejects(createTranscriber({ ...options, fetch: failing((url) => url.endsWith("/transcript")) })(Buffer.from("x")), /returned 500/);
-  assert.equal(warnings.length, 2);
-  assert.doesNotMatch(JSON.stringify(warnings), /secret-key|job-1|private detail|cdn\.example/);
-  await createTranscriber({ ...options, fetch: kept.fetch })(Buffer.from("x"));
-  assert.equal(warnings.length, 2);
+test("stays off without a usable key", () => {
+  for (const apiKey of [undefined, "", " "]) assert.equal(createTranscriber({ apiKey }), null);
+});
+
+test("stops when the service does not answer in time", async () => {
+  const { calls, fetch } = service(({ signal }) => new Promise((_resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("signal ignored")), 5_000);
+    signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); });
+  }));
+  const started = Date.now();
+  await assert.rejects(createTranscriber({ apiKey: "key", fetch, timeoutMs: 30 })(voiceNote(1)), { code: "ETRANSCRIBE" });
+  assert.ok(Date.now() - started < 4_000);
+  assert.equal(calls.length, 1);
 });
 
 test("measures Ogg Opus audio from its packets", () => {
