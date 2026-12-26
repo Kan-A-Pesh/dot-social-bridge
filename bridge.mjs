@@ -1639,15 +1639,16 @@ export class WhatsAppBridge extends EventEmitter {
       unchanged()
     }
     this._refreshBotIdentitySeeds()
-    const [owners, bots, metadata] = await Promise.all([
-      this._identityAliases(this.ownerIdentities.ownerIds),
+    const [bots, metadata] = await Promise.all([
       this._identityAliases(this.botIdentityIds),
       socket.groupMetadata(chatId)
     ])
     check()
     this.botIdentityIds = bots
     const members = metadata?.id === chatId && Array.isArray(metadata.participants) ? memberAddresses(metadata) : []
-    if (![owners, bots].every((ids) => members.some((row) => row.some((id) => ids.has(id))))) {
+    // The owner counts only under a verified ID: a cached phone number may now
+    // belong to another member.
+    if (![this.ownerIdentities.ownerIds, bots].every((ids) => members.some((row) => row.some((id) => ids.has(id))))) {
       throw groupError('The owner and Dot must both be members of this group')
     }
     this._rememberOwner(chatId, members)

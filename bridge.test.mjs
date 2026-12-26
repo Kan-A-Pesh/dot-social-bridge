@@ -3581,6 +3581,13 @@ test('the owner can read a group and write in it once, with real mentions of cur
   members.delete(owner)
   await refuse({ mentions: [] }, /must both be members/)
   await assert.rejects(bridge.groupRecent({ chatId: group }), /must both be members/)
+  // The owner left and a cached link still gives them a number now held by someone else.
+  const reused = { id: '444444@lid', phoneNumber: '33600000001@s.whatsapp.net' }
+  members.add(reused)
+  bridge.socket.signalRepository = { lidMapping: { getPNForLID: async id => id === owner ? reused.phoneNumber : null } }
+  await refuse({ mentions: [] }, /must both be members/)
+  await assert.rejects(bridge.groupRecent({ chatId: group }), /must both be members/)
+  members.delete(reused)
   members.add(owner)
   members.delete(bot)
   await refuse({ mentions: [] }, /must both be members/)
