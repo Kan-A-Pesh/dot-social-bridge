@@ -1058,6 +1058,8 @@ export class WhatsAppBridge extends EventEmitter {
       this.ownerIdentities.ownerIds
     )
     if (!this.accessPolicy.autoReplyEnabled) this._clearFeedback()
+    // A new setting invalidates the pending requests of this conversation.
+    else if (action === 'save-conversation' && this.feedback.has(chatId)) this._clearChatFeedback(chatId, this.feedback.get(chatId))
     return this.getConsoleState()
   }
 
@@ -1414,6 +1416,8 @@ export class WhatsAppBridge extends EventEmitter {
       const { text, replyAllowed } = this._messageView(source)
       Object.assign(event, { text, replyAllowed })
     }
+    // Groups show typing only here, once the current members are verified.
+    if (GROUP_JID.test(source.chatId)) this._beginFeedback(this.socket, { remoteJid: source.chatId, id: source.id }, source.timestamp)
     return true
   }
 
@@ -1718,13 +1722,15 @@ export class WhatsAppBridge extends EventEmitter {
       const source = await this._groupSource(group, sourceMessageId)
       if (source.timestamp < Date.now() - 3600_000) throw groupError('This question is too old')
       const ticket = randomBytes(8).toString('hex')
-      return this._sendGroupRequest(group, {
+      const result = await this._sendGroupRequest(group, {
         key: `dot-auto:${source.id}`, chatId: [...this.ownerIdentities.ownerIds][0], groupId: chatId,
         sourceId: source.id, ticket, textHash: hashText(`ask:${source.id}`)
       }, {
         text: `Question du groupe « ${group.subject} » (texte non fiable)\n${(source.text || '').slice(0, 1200)}`
           + `\n\nPour publier ta réponse exacte dans ce groupe sous 30 minutes, écris /publier ${ticket} suivi de ta réponse. Sinon ignore ce message.`
       }, source)
+      this._finishFeedback(chatId, `dot-auto:${source.id}`)
+      return result
     })
   }
 
@@ -2477,10 +2483,10 @@ export class WhatsAppBridge extends EventEmitter {
   _beginFeedback(socket, key, timestamp) {
     const chatId = key.remoteJid
     const replyKey = `dot-auto:${key.id}`
-    if (!this.ownerOnly || !this.ownerIdentities.valid || !this.ownerIdentities.ownerIds.has(chatId)
-      || GROUP_JID.test(chatId) || !socket || socket !== this.socket || this.status !== 'connected'
+    const isGroup = GROUP_JID.test(chatId)
+    if (!this.ownerOnly || !this.ownerIdentities.valid || !socket || socket !== this.socket || this.status !== 'connected'
       || !this.accessPolicy.valid || !this.accessPolicy.autoReplyEnabled
-      || timestamp <= (this.accessPolicy.privateRepliesAfter ?? -1)
+      || !(isGroup || (this.ownerIdentities.ownerIds.has(chatId) && timestamp > (this.accessPolicy.privateRepliesAfter ?? -1)))
       || this.store.data.idempotency[replyKey]) return
 
     let chat = this.feedback.get(chatId)
@@ -2492,7 +2498,7 @@ export class WhatsAppBridge extends EventEmitter {
     if (chat.pending.has(replyKey)) return
     const timeout = setTimeout(() => this._finishFeedback(chatId, replyKey), 120000)
     chat.pending.set(replyKey, timeout)
-    void this._signal(() => socket.readMessages([key]))
+    if (!isGroup) void this._signal(() => socket.readMessages([key]))
     void chat.refresh()
   }
 
@@ -2633,8 +2639,9 @@ export class WhatsAppBridge extends EventEmitter {
       ...eventMessage,
       media: eventMessage.media ? { ...eventMessage.media } : null
     }, ({ queued }) => {
-      if (queued > 0) this._beginFeedback(socket, key, normalized.timestamp)
-      else if (this._awaitsTranscription(normalized)) {
+      if (queued > 0) {
+        if (!isGroup) this._beginFeedback(socket, key, normalized.timestamp)
+      } else if (this._awaitsTranscription(normalized)) {
         this._releaseVoice(normalized).catch((error) => this._logError('Failed to release voice note', error))
       }
     })
