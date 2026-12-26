@@ -3521,35 +3521,63 @@ test('a member change while the send is being stored stops it without losing the
   assert.deepEqual(sentMessages.map(m => m.chatId), [group, owner, group])
 })
 
-test('an authorized group mention shows typing until it is answered, forwarded or invalidated', async t => {
-  const { bridge, group, a, receive, configure, send, mention } = await openGroupFixture(t)
+test('a group shows typing from the verified delivery until the answer, the forward or a new setting', async t => {
+  const { bridge, group, a, members, receive, configure, send, mention } = await openGroupFixture(t)
   const reads = [], states = []
   bridge.socket.readMessages = async keys => reads.push(...keys)
   bridge.socket.sendPresenceUpdate = async (state, jid) => states.push([state, jid])
-  let queued = 1
-  bridge.on('message', (message, published) => published({ queued }))
+  const events = new Map()
+  bridge.on('message', (message, published) => { events.set(message.id, message); published({ queued: 1 }) })
+  bridge.on('pendingMention', message => events.set(message.id, message))
+  const deliver = id => {
+    const event = events.get(id)
+    return bridge.canDeliver({ ...event, timestamp: new Date(event.timestamp).toISOString() })
+  }
   const composing = ['composing', group], paused = ['paused', group]
   const next = () => states.splice(0)
 
   await receive('ordinary', a)
-  queued = 0
-  await receive('unmatched', a, mention)
-  assert.deepEqual(next(), [])
-  queued = 1
-
+  assert.equal(events.size, 0)
   await receive('answered', a, mention)
+  assert.deepEqual(next(), [])
+  assert.equal(await deliver('answered'), true)
+  assert.equal(await deliver('answered'), true)
   assert.deepEqual(next(), [composing])
   await send(group, 'answered')
   assert.deepEqual(next(), [paused])
 
-  await receive('forwarded', a, mention)
-  await bridge.askOwner({ chatId: group, sourceMessageId: 'forwarded' })
-  assert.deepEqual(next(), [composing, paused])
+  // The member left between the mention and its delivery.
+  await receive('removed', a, mention)
+  members.delete(a)
+  assert.equal(await deliver('removed'), false)
+  members.add(a)
+  assert.deepEqual(next(), [])
+
+  // The member list was unavailable on arrival.
+  const { groupMetadata } = bridge.socket
+  const offline = async () => { throw new Error('offline') }
+  bridge.socket.groupMetadata = offline
+  await receive('late', a, mention)
+  await assert.rejects(deliver('late'), /offline/)
+  assert.deepEqual(next(), [])
+  bridge.socket.groupMetadata = groupMetadata
+  assert.equal(await deliver('late'), true)
+  assert.deepEqual(next(), [composing])
+
+  // A failed forward keeps the request open.
+  const ask = () => bridge.askOwner({ chatId: group, sourceMessageId: 'late' })
+  bridge.socket.groupMetadata = offline
+  await assert.rejects(ask(), /offline/)
+  bridge.socket.groupMetadata = groupMetadata
+  assert.deepEqual(next(), [])
+  await ask()
+  assert.deepEqual(next(), [paused])
 
   await receive('invalidated', a, mention)
+  await deliver('invalidated')
   await configure(group, 'off')
   assert.deepEqual(next(), [composing, paused])
-  await receive('disabled', a, mention)
+  assert.equal(await deliver('invalidated'), false)
   assert.deepEqual(next(), [])
   assert.equal(bridge.feedback.size, 0)
   // Members never see an automatic read receipt.
