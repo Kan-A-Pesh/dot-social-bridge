@@ -766,8 +766,9 @@ test("container subscriptions isolate a single chat and recheck revoked events b
   await manager.start();
   const schema = manager.list().events[0].inputSchema;
   assert.equal(schema.properties.chatIds.maxItems, 1);
-  assert.equal(schema.properties.ownerGroups, undefined);
-  await assert.rejects(manager.subscribe(ownerGroupSubscription(), "owner"));
+  const both = ownerGroupSubscription();
+  both.arguments = { chatIds: [CHAT_B], ownerGroups: true };
+  await assert.rejects(manager.subscribe(both, "owner"));
   await assert.rejects(manager.subscribe(subscription([CHAT_A, CHAT_B]), "owner"));
   await manager.subscribe(subscription([CHAT_B]), "owner");
   assert.equal((await manager.publish(message())).queued, 0);
@@ -844,50 +845,47 @@ test("verified group delivery retries a 503 past the old membership deadline", a
   assert.equal(manager.health.lastDeliveryError, null);
 });
 
-test("family event subscriptions stay on the authorized chat after changing credentials", async t => {
-  const { familyAccess, familyConfig } = await import("./family.mjs");
-  const env = { FAMILY_GROUP_ID: CHAT_B, FAMILY_PEER_LID: "123456@lid", OWNER_LID, FAMILY_GROUP_TOKEN: "a".repeat(40) };
-  assert.equal(familyConfig({}), null);
-  assert.throws(() => familyConfig({ ...env, FAMILY_PEER_LID: OWNER_LID }));
-  assert.throws(() => familyConfig({ ...env, FAMILY_GROUP_TOKEN: "" }));
-  let family = familyConfig(env);
-  const owner = "family-owner-" + family.version;
-  const group = "family-group-" + family.version;
-  const ctx = await fixture({ exactChatOnly: true, transport: echoVerification,
-    allowsChat: (id, chat) => familyAccess(family, id, chat) });
-  t.after(() => ctx.cleanup());
-  await ctx.manager.start();
-  await assert.rejects(ctx.manager.subscribe(subscription([OWNER_LID]), group));
-  await assert.rejects(ctx.manager.subscribe(subscription([CHAT_B]), owner));
-  await assert.rejects(ctx.manager.subscribe(subscription([CHAT_B]), "owner"));
-  await ctx.manager.subscribe(subscription([CHAT_B]), group);
-  await ctx.manager.subscribe(subscription([OWNER_LID]), owner);
-  family = familyConfig({ ...env, FAMILY_GROUP_TOKEN: "b".repeat(40) });
-  assert.equal((await ctx.manager.publish(message({ chatId: CHAT_B, replyAllowed: true, mentionsBot: true }))).queued, 0);
-});
-
-test("family subscriptions stay retired when their configuration is restored", async t => {
-  const { familyAccess, familyConfig } = await import("./family.mjs");
-  const enabled = familyConfig({ FAMILY_GROUP_ID: CHAT_B, FAMILY_PEER_LID: "123456@lid", OWNER_LID, FAMILY_GROUP_TOKEN: "a".repeat(40) });
-  let family = enabled;
-  const ctx = await fixture({ exactChatOnly: true, transport: echoVerification,
-    allowsChat: (id, chat) => familyAccess(family, id, chat) });
-  t.after(() => ctx.cleanup());
-  await ctx.manager.start();
-  await ctx.manager.subscribe(subscription([CHAT_B]), "family-group-" + enabled.version);
-  await ctx.manager.subscribe(subscription([OWNER_LID]), "family-owner-" + enabled.version);
-  const restart = async next => {
-    await ctx.manager.stop();
-    family = next;
-    await ctx.manager.start();
-    // Read the file now: stopping the manager would save the state by itself.
-    const saved = JSON.parse(await fs.readFile(ctx.manager.statePath, "utf8")).subscriptions.length;
-    assert.equal(ctx.manager.stats().subscriptions, saved);
-    return saved;
+test("container group subscription covers every verified group mention and nothing private", async t => {
+  const delivered = [];
+  const checked = [];
+  const options = {
+    exactChatOnly: true,
+    canDeliver: data => {
+      checked.push(data.id);
+      return data.id !== "disabled-group";
+    },
+    transport: request => {
+      const body = JSON.parse(request.body);
+      if (body.type !== "verification") delivered.push(body.data.id);
+      return echoVerification(request);
+    },
   };
-  assert.equal(await restart(enabled), 2);
-  assert.equal(await restart(null), 0);
-  assert.equal(await restart(enabled), 0);
+  const context = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await context.cleanup();
+  });
+  const { manager } = context;
+  await manager.start();
+  assert.deepEqual(manager.list().events[0].inputSchema.oneOf.map(item => item.required), [["chatIds"], ["ownerGroups"]]);
+  await manager.subscribe(ownerGroupSubscription(), "owner");
+  assert.equal((await manager.publish(message())).queued, 0);
+  assert.equal((await manager.publish(message({ id: "disabled-group", chatId: CHAT_B }))).queued, 1);
+  // A mention awaiting the membership check is not marked replyAllowed yet.
+  assert.equal((await manager.publish(message({ id: "pending", chatId: CHAT_B, replyAllowed: false }))).queued, 1);
+  assert.equal((await manager.publish(message({ id: "new-group", chatId: "987654321@g.us", replyAllowed: true }))).queued, 1);
+  await waitUntil(() => delivered.length === 2);
+  assert.deepEqual(checked, ["disabled-group", "pending", "new-group"]);
+  assert.deepEqual(delivered, ["pending", "new-group"]);
+
+  await manager.stop();
+  await manager.publish(message({ id: "queued", chatId: CHAT_B, replyAllowed: false }));
+  await manager.stop();
+  restored = new EventSubscriptions({ ...options, dataDir: context.dataDir, logger: { error() {} },
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }] });
+  await restored.start();
+  await waitUntil(() => delivered.includes("queued"));
 });
 
 test("slow preparation holds only its own chat and is revalidated before delivery", async t => {
@@ -1103,4 +1101,47 @@ test("the permission deadline spans preparations and ends with a completed one",
   await waitUntil(() => manager.queue.length === 0);
   assert.equal(manager.health.lastDeliveryError, "permission_check_timeout");
   assert.deepEqual(delivered, ["slow"]);
+});
+
+test("saved webhooks of the removed family connections are dropped with their queue", async (t) => {
+  const delivered = [];
+  const options = {
+    exactChatOnly: true,
+    canDeliver: async () => true,
+    transport: async (request) => {
+      const response = echoVerification(request);
+      if (response.status === 204) delivered.push(String(request.url));
+      return response;
+    },
+  };
+  const context = await fixture(options);
+  let restored;
+  t.after(async () => {
+    await restored?.stop();
+    await context.cleanup();
+  });
+  await context.manager.start();
+  for (const principal of ["former-owner", "former-group", "owner"]) {
+    await context.manager.subscribe(subscription([CHAT_A], `https://hooks.example.test/${principal}`), principal);
+  }
+  await context.manager.stop();
+  await context.manager.publish(message());
+  // The state as the previous version saved it, with one waiting event for each.
+  const statePath = path.join(context.dataDir, "events-state.json");
+  const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+  assert.equal(state.queue.length, 3);
+  state.subscriptions[0].principal = "family-owner-first";
+  state.subscriptions[1].principal = "family-group-first";
+  await fs.writeFile(statePath, JSON.stringify(state));
+
+  restored = new EventSubscriptions({
+    ...options, dataDir: context.dataDir, logger: { error() {} },
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  await restored.start();
+  assert.deepEqual([...restored.subscriptions.values()].map(({ principal }) => principal), ["owner"]);
+  await waitUntil(() => restored.queue.length === 0);
+  await restored.publish(message({ id: "wamid-2" }));
+  await waitUntil(() => delivered.length === 2 && restored.queue.length === 0);
+  assert.deepEqual(delivered, Array(2).fill("https://hooks.example.test/owner"));
 });

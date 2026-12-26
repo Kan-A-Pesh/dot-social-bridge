@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,7 +119,6 @@ async function fixture(t, options = {}) {
       allowInsecureHttp: true,
       allowLocalRedirects: true,
       trustedProxies: options.trustedProxies,
-      family: options.family, groupToken: options.groupToken,
       ...(options.now ? { now: options.now } : {}),
     },
     logger: {},
@@ -770,104 +769,90 @@ test("container forwards the exact source and pagination cursor for context read
   assert.deepEqual((await response.json()).result.structuredContent.result, [args]);
 });
 
-test("family OAuth isolates group and owner tools even when invoked by name", async t => {
-  const family = { owner: "123456@lid", group: "123456@g.us", version: "v1" };
-  const groupToken = "x".repeat(40);
-  const { base, bridge } = await fixture(t, { family, groupToken });
+test("container exposes the group tools with their scopes and forwards exact values", async t => {
+  const { base, bridge } = await fixture(t);
+  const token = async scope => (await (await exchange(base, await register(base, scope))).json()).access_token;
+  const [all, read] = [await token("whatsapp.read whatsapp.send"), await token("whatsapp.read")];
+  const call = async (access, name, args) => (await rpc(base, access, "tools/call", { name, arguments: args })).json();
+  const names = ["whatsapp_group_recent", "whatsapp_group_send", "whatsapp_ask_owner"];
+  const list = async () => (await (await rpc(base, all, "tools/list")).json()).result.tools;
+  const calls = [];
+  bridge.groupRecent = args => { calls.push(args); return { messages: [] }; };
+  bridge.groupSend = args => { calls.push(args); return { messageId: "sent" }; };
+  bridge.askOwner = args => { calls.push(args); return { messageId: "asked" }; };
+  bridge.sendText = args => { calls.push(args); return "replied"; };
+  const chatId = "123456@g.us";
+
+  // The local version keeps its own tools.
+  assert.ok(!(await list()).some(tool => names.includes(tool.name)));
+  assert.equal((await call(all, names[0], { chatId })).error.code, -32601);
   bridge.ownerOnly = true;
-  bridge.familyRecent = () => ({ messages: [] });
-  bridge.familySend = ({ action }) => ({ action });
-  const login = async credential => (await (await exchange(base, await register(base, "whatsapp.read whatsapp.send", credential))).json()).access_token;
-  const owner = await login(ADMIN_TOKEN);
-  const group = await login(groupToken);
-  const call = async (token, name, args) => (await rpc(base, token, "tools/call", { name, arguments: args })).json();
-  const names = async token => (await (await rpc(base, token, "tools/list")).json()).result.tools.map(tool => tool.name);
-  assert.deepEqual(await names(group), ["whatsapp_get_messages", "family_reply", "family_ask_owner"]);
-  assert.ok((await names(owner)).includes("family_send"));
-  assert.ok((await call(group, "family_recent", {})).error);
-  assert.ok((await call(group, "whatsapp_get_messages", { chatId: family.owner, sourceMessageId: "test" })).error);
-  assert.ok((await call(group, "whatsapp_send_text", { chatId: family.owner, text: "bad", idempotencyKey: "bad-request" })).error);
-  assert.ok((await call(owner, "family_reply", { sourceMessageId: "test", text: "Hi", mentionPeer: true })).error);
-  assert.ok((await call(owner, "family_recent", {})).result.structuredContent);
-  assert.ok((await call(group, "family_ask_owner", { sourceMessageId: "test", action: "publish" })).error);
-  assert.ok((await call(group, "family_ask_owner", { sourceMessageId: "test" })).result.structuredContent);
-});
+  const tools = await list();
+  assert.deepEqual(tools.map(tool => tool.name).filter(name => names.includes(name)), names);
+  assert.ok(tools.find(tool => tool.name === "whatsapp_send_text").inputSchema.properties.mentions);
+  assert.ok(!tools.some(tool => tool.name.startsWith("family_")));
 
-test("refresh preserves the family group identity and stale grants fail after rotation or disabling", async t => {
-  const { createAuthManager } = await import("./auth.mjs");
-  const family = { owner: "123456@lid", group: "123456@g.us", version: "first" };
-  const groupToken = "x".repeat(40);
-  const { base, dataDir } = await fixture(t, { family, groupToken });
-  const grant = await register(base, "whatsapp.read", groupToken);
-  const tokens = await (await exchange(base, grant)).json();
-  const refresh = { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: grant.clientId, resource: RESOURCE_URL };
-  const rotated = await (await exchange(base, grant, refresh)).json();
-  const list = await (await rpc(base, rotated.access_token, "tools/list")).json();
-  assert.ok(list.result.tools.some(tool => tool.name === "family_reply"));
-  assert.ok(!list.result.tools.some(tool => tool.name === "family_send"));
-  const { copyFile } = await import("node:fs/promises");
-  for (const next of [null, { ...family, version: "second" }]) {
-    const snapshot = await mkdtemp(join(dataDir, "oauth-"));
-    await copyFile(join(dataDir, "auth-state.json"), join(snapshot, "auth-state.json"));
-    const auth = await createAuthManager({ dataDir: snapshot, publicUrl: PUBLIC_URL, adminToken: ADMIN_TOKEN, groupToken, family: next, allowInsecureHttp: true });
-    const rejectsGroup = async manager => {
-      await assert.rejects(manager.authenticateBearer("Bearer " + rotated.access_token), { code: "invalid_token" });
-      await assert.rejects(manager.exchangeToken({ ...refresh, refresh_token: rotated.refresh_token }), { code: "invalid_grant" });
-    };
-    // Restoring the first configuration must not bring the old grants back. Reopen
-    // before any exchange, which would save the state by itself.
-    const restored = await createAuthManager({ dataDir: snapshot, publicUrl: PUBLIC_URL, adminToken: ADMIN_TOKEN, groupToken, family, allowInsecureHttp: true });
-    await rejectsGroup(restored);
-    await rejectsGroup(auth);
+  assert.ok((await call(read, names[0], { chatId })).result.structuredContent);
+  const message = { chatId, text: "Bonjour", mentions: ["+33600000000"], idempotencyKey: "request-1" };
+  assert.ok((await call(read, names[1], message)).error);
+  assert.ok((await call(read, names[2], { chatId, sourceMessageId: "q" })).error);
+  assert.equal((await call(all, names[1], message)).result.structuredContent.messageId, "sent");
+  assert.equal((await call(all, names[2], { chatId, sourceMessageId: "q" })).result.structuredContent.messageId, "asked");
+  const reply = { ...message, idempotencyKey: "dot-auto:q" };
+  assert.equal((await call(all, "whatsapp_send_text", reply)).result.structuredContent.messageId, "replied");
+  assert.deepEqual(calls, [{ chatId, limit: 20 }, message, { chatId, sourceMessageId: "q" }, reply]);
+  for (const mentions of ["a", [1], Array(11).fill("+33600000000")]) {
+    assert.equal((await call(all, names[1], { ...message, mentions })).error.code, -32602);
   }
-  const same = await createAuthManager({ dataDir, publicUrl: PUBLIC_URL, adminToken: ADMIN_TOKEN, groupToken, family, allowInsecureHttp: true });
-  assert.match((await same.authenticateBearer("Bearer " + rotated.access_token)).id, /^family-group-/);
+  assert.equal(calls.length, 4);
+
+  // A refusal tells Dot what to correct.
+  bridge.groupSend = async () => { throw Object.assign(new Error("Too many messages"), { rpcCode: -32602 }); };
+  assert.equal((await call(all, names[1], message)).error.message, "Too many messages");
 });
 
-test("invalid family credentials fail startup without retiring existing subscriptions", async t => {
-  const { EventSubscriptions } = await import("./events.mjs");
-  const { familyAccess } = await import("./family.mjs");
+test("the container refuses the local group tools even when called directly", async t => {
+  const { base, bridge } = await fixture(t);
+  const { access_token } = await (await exchange(base, await register(base, "whatsapp.read"))).json();
+  const call = async (name, args) => (await rpc(base, access_token, "tools/call", { name, arguments: args })).json();
+  const calls = [];
+  bridge.getGroupInfo = () => { calls.push("info"); return { subject: "Groupe", description: "" }; };
+  bridge.getPendingReplies = () => { calls.push("pending"); return []; };
+  const requests = [
+    ["whatsapp_get_group_info", { chatId: "123456@g.us" }],
+    ["whatsapp_get_pending_replies", { scope: "groups", after: 1 }],
+  ];
+  for (const [name, args] of requests) assert.ok((await call(name, args)).result);
+  assert.deepEqual(calls, ["info", "pending"]);
+  bridge.ownerOnly = true;
+  for (const [name, args] of requests) assert.equal((await call(name, args)).error.code, -32601);
+  assert.equal(calls.length, 2);
+});
+
+test("grants of the removed group connection are deleted at startup", async t => {
+  const { createAuthManager } = await import("./auth.mjs");
+  const { base, dataDir } = await fixture(t);
+  const grant = await register(base, "whatsapp.read");
+  const tokens = await (await exchange(base, grant)).json();
+  const snapshot = await mkdtemp(join(dataDir, "oauth-"));
+  const state = JSON.parse(await readFile(join(dataDir, "auth-state.json"), "utf8"));
+  for (const collection of ["accessTokens", "refreshTokens"]) {
+    for (const item of Object.values(state[collection])) item.principal = "family-group-first";
+  }
+  await writeFile(join(snapshot, "auth-state.json"), JSON.stringify(state), { mode: 0o600 });
+  const auth = await createAuthManager({ dataDir: snapshot, publicUrl: PUBLIC_URL, adminToken: ADMIN_TOKEN, allowInsecureHttp: true });
+  await assert.rejects(auth.authenticateBearer("Bearer " + tokens.access_token), { code: "invalid_token" });
+  assert.deepEqual(JSON.parse(await readFile(join(snapshot, "auth-state.json"), "utf8")).accessTokens, {});
+});
+
+test("invalid credentials fail startup before any message can be received", async t => {
   const dataDir = await mkdtemp(join(tmpdir(), "baileys-dot-startup-"));
-  const first = { owner: "123456@lid", group: "123456789@g.us", version: "first" };
-  const second = { ...first, version: "second" };
-  const managers = [];
-  t.after(async () => {
-    await Promise.allSettled(managers.map(manager => manager.stop()));
-    await rm(dataDir, { recursive: true, force: true });
-  });
-  const eventsFor = family => {
-    const manager = new EventSubscriptions({
-      dataDir, logger: { error() {} }, exactChatOnly: true,
-      allowsChat: (principal, chatId) => familyAccess(family, principal, chatId),
-      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-      transport: ({ body }) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(body).challenge }) }),
-    });
-    managers.push(manager);
-    return manager;
-  };
-  const original = eventsFor(first);
-  await original.start();
-  await original.subscribe({
-    name: "whatsapp.message_received", arguments: { chatIds: [first.group] }, cursor: null,
-    delivery: { mode: "webhook", url: "https://hooks.example.test/events", secret: `whsec_${Buffer.alloc(32, 1).toString("base64")}` },
-  }, "family-group-first");
-  await original.stop();
-  const before = await readFile(original.statePath, "utf8");
-  assert.equal(JSON.parse(before).subscriptions.length, 1);
-
-  let bridgeStarts = 0;
-  const start = (adminToken, groupToken) => startServices({
-    bridge: { ...mockBridge(), start: async () => { bridgeStarts += 1; } },
-    events: eventsFor(second),
-    config: { dataDir, publicUrl: PUBLIC_URL, adminToken, groupToken, family: second, allowInsecureHttp: true },
-  });
-  // The incoming message flow also loads the subscriptions, so the bridge must stay stopped.
-  const sharedToken = ADMIN_TOKEN.padEnd(32, "x");
-  await assert.rejects(start(sharedToken, sharedToken), /Separate family credentials/);
-  assert.equal(bridgeStarts, 0);
-  assert.equal(await readFile(original.statePath, "utf8"), before);
-
-  await start(ADMIN_TOKEN, "x".repeat(40));
-  assert.equal(bridgeStarts, 1);
-  assert.equal(JSON.parse(await readFile(original.statePath, "utf8")).subscriptions.length, 0);
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let starts = 0;
+  const start = async () => { starts += 1; };
+  await assert.rejects(startServices({
+    bridge: { ...mockBridge(), start }, events: { ...mockEvents(), start },
+    config: { dataDir, publicUrl: PUBLIC_URL, adminToken: "short", allowInsecureHttp: true },
+  }), /ADMIN_TOKEN/);
+  assert.equal(starts, 0);
 });

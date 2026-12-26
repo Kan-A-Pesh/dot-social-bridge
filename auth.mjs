@@ -135,12 +135,6 @@ export async function createAuthManager(config = {}) {
   const statePath = join(dataDir, "auth-state.json");
   const now = config.now || Date.now;
   const adminToken = await readAdminToken(config);
-  const family = config.family;
-  if (family && (!config.groupToken || config.groupToken.length < 32 || safeEqual(config.groupToken, adminToken))) {
-    throw new Error("Separate family credentials are required");
-  }
-  const ownerId = family ? "family-owner-" + family.version : "owner";
-  const groupId = family ? "family-group-" + family.version : null;
   if (adminToken.length < 16) throw new Error("ADMIN_TOKEN must contain at least 16 characters");
   const allowLocalRedirects = config.allowLocalRedirects === true || process.env.ALLOW_LOCAL_OAUTH_REDIRECTS === "true";
   if (config.additionalScopes !== undefined && (!Array.isArray(config.additionalScopes)
@@ -180,7 +174,7 @@ export async function createAuthManager(config = {}) {
   let retired = false;
   for (const collection of ["codes", "accessTokens", "refreshTokens"]) {
     for (const [key, grant] of Object.entries(state[collection])) {
-      if ([ownerId, groupId].includes(grant?.principal ?? "owner")) continue;
+      if ((grant?.principal ?? "owner") === "owner") continue;
       delete state[collection][key];
       retired = true;
     }
@@ -357,8 +351,7 @@ export async function createAuthManager(config = {}) {
         const pending = state.oauthCsrf[csrfHash];
         delete state.oauthCsrf[csrfHash];
         if (!pending || pending.expiresAt <= now()) throw new OAuthError("invalid_request", "Authorization page expired. Start again.");
-        const groupLogin = family && safeEqual(String(fields.admin_token || ""), config.groupToken);
-        if (!groupLogin && !safeEqual(String(fields.admin_token || ""), adminToken)) {
+        if (!safeEqual(String(fields.admin_token || ""), adminToken)) {
           const error = new OAuthError("access_denied", "Admin authentication failed", 403);
           error.authorizationRequest = pending.request;
           throw error;
@@ -366,7 +359,7 @@ export async function createAuthManager(config = {}) {
         const code = secret();
         state.codes[sha256(code)] = {
           ...pending.request,
-          principal: groupLogin ? groupId : ownerId,
+          principal: "owner",
           createdAt: now(),
           expiresAt: now() + 5 * 60_000,
         };
@@ -425,7 +418,7 @@ export async function createAuthManager(config = {}) {
           throw error;
         }
         const id = token.principal ?? "owner";
-        if (id !== ownerId && id !== groupId) throw new OAuthError("invalid_token", "Reconnect WhatsApp", 401);
+        if (id !== "owner") throw new OAuthError("invalid_token", "Reconnect WhatsApp", 401);
         return { id, scopes: [...token.scopes], clientId: token.clientId };
       });
     },
@@ -478,7 +471,7 @@ export async function createAuthManager(config = {}) {
   };
 
   function issueTokens(clientId, scopes, tokenResource, principal = "owner") {
-    if (principal !== ownerId && principal !== groupId) throw new OAuthError("invalid_grant", "Reconnect WhatsApp");
+    if (principal !== "owner") throw new OAuthError("invalid_grant", "Reconnect WhatsApp");
     const accessToken = secret();
     const refreshToken = secret();
     const createdAt = now();
